@@ -10,6 +10,7 @@ import { GroupRenderer } from '../GroupRenderer';
 import { CommentBubble } from '../CommentBubble';
 import { ContextMenu } from '../ContextMenu';
 import { getTempLinePath, getSelectionBox } from '@/utils/geometry';
+import { buildProxyMap } from '@/utils/routing';
 
 interface CanvasProps {
   interactive?: boolean;
@@ -38,6 +39,11 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
   const activeGroups = previewVersionId && versions.length > 0
     ? versions.find(v => v.id === previewVersionId)?.groups || diagram.groups
     : diagram.groups;
+
+  const proxyMap = useMemo(
+    () => buildProxyMap(activeLines, activeNodes, activeGroups),
+    [activeLines, activeNodes, activeGroups]
+  );
 
   const getDiffType = (type: 'node' | 'line' | 'group', id: string): 'added' | 'removed' | 'modified' | 'moved' | null => {
     const diff = diffResults.find(d => d.type === type && d.id === id);
@@ -205,6 +211,8 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
                 key={line.id}
                 line={line}
                 nodes={activeNodes}
+                groups={activeGroups}
+                proxyMap={proxyMap}
                 isSelected={interactive && !previewVersionId && canvas.selectedLineIds.includes(line.id)}
                 zoom={canvas.zoom}
                 interactive={interactive && !previewVersionId}

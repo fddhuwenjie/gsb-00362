@@ -24,6 +24,150 @@ export interface FlowNode {
   isCollapsed?: boolean;
 }
 
+export interface Waypoint {
+  id?: string;
+  x: number;
+  y: number;
+  fixed?: boolean;
+  conflict?: boolean;
+}
+
+export type RoutingConflictType =
+  | 'unroutable'
+  | 'fixed-waypoint-in-obstacle'
+  | 'segment-crosses-obstacle';
+
+export interface RoutingConflict {
+  type: RoutingConflictType;
+  waypointIndex?: number;
+  segmentIndex?: number;
+  message: string;
+}
+
+export interface LineRoutingVersions {
+  routingInputHash: string;
+  pathVersion: number;
+  waypointsVersion: number;
+  author?: string;
+  timestamp?: number;
+}
+
+export type RerouteTrigger =
+  | 'initial'
+  | 'line-add'
+  | 'node-drag'
+  | 'group-toggle'
+  | 'group-create'
+  | 'group-delete'
+  | 'waypoint-add'
+  | 'waypoint-remove'
+  | 'waypoint-move'
+  | 'remote-op'
+  | 'manual-recalc'
+  | 'import'
+  | 'auto-layout'
+  | 'node-delete'
+  | 'undo-redo';
+
+export interface DiagnosticEndpoint {
+  nodeId: string;
+  anchor: AnchorPosition;
+  point: { x: number; y: number };
+  direction: string;
+  viaProxy: boolean;
+  proxyGroupId?: string;
+}
+
+export interface DiagnosticObstacle {
+  id: string;
+  kind: 'node' | 'group' | 'label';
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface DiagnosticSegmentScore {
+  index: number;
+  start: { x: number; y: number };
+  end: { x: number; y: number };
+  startDir: string | null;
+  endDir: string | null;
+  found: boolean;
+  bends: number;
+  length: number;
+  f: number;
+  iterations: number;
+  statesExplored: number;
+  degraded: boolean;
+  fallbackReason: string | null;
+}
+
+export interface DiagnosticFixedWaypoint {
+  id: string | null;
+  x: number;
+  y: number;
+  inObstacle: boolean;
+  obstacleId: string | null;
+  obstacleKind: string | null;
+}
+
+export interface LineDiagnostics {
+  lineId: string;
+  schemaVersion: 1;
+  endpoints: {
+    from: DiagnosticEndpoint;
+    to: DiagnosticEndpoint;
+  };
+  obstacles: DiagnosticObstacle[];
+  fixedWaypoints: DiagnosticFixedWaypoint[];
+  segments: DiagnosticSegmentScore[];
+  degraded: boolean;
+  degradationReason: string | null;
+  parallelLane: number;
+  parallelTotal: number;
+  selfLoop: boolean;
+  hidden: boolean;
+  totalBends: number;
+  totalLength: number;
+  totalIterations: number;
+  totalStatesExplored: number;
+  pathPoints: { x: number; y: number }[];
+  pathHash: string;
+  routingInputHash: string;
+  pathVersion: number;
+  waypointsVersion: number;
+  lastTrigger: RerouteTrigger;
+  routedAt: number;
+}
+
+export interface PathSegmentDiff {
+  index: number;
+  changed: boolean;
+  oldStart?: { x: number; y: number };
+  newStart?: { x: number; y: number };
+  oldEnd?: { x: number; y: number };
+  newEnd?: { x: number; y: number };
+}
+
+export interface LineDiagnosticComparison {
+  lineId: string;
+  oldVersion: number;
+  newVersion: number;
+  pathChanged: boolean;
+  obstaclesChanged: boolean;
+  fixedWaypointsChanged: boolean;
+  degradationChanged: boolean;
+  triggerChanged: boolean;
+  changedSegments: PathSegmentDiff[];
+  oldConflicts: string[];
+  newConflicts: string[];
+  addedConflicts: string[];
+  removedConflicts: string[];
+  oldPathHash: string;
+  newPathHash: string;
+}
+
 export interface FlowLine {
   id: string;
   fromNodeId: string;
@@ -36,7 +180,36 @@ export interface FlowLine {
   label: string;
   color: string;
   width: number;
-  waypoints?: { x: number; y: number }[];
+  waypoints?: Waypoint[];
+  conflicts?: RoutingConflict[];
+  routing?: LineRoutingVersions;
+}
+
+export type RemoteOperationType =
+  | 'move-node'
+  | 'group-collapse'
+  | 'add-waypoint'
+  | 'remove-waypoint'
+  | 'move-waypoint'
+  | 'set-waypoint-fixed';
+
+export interface RemoteOperation {
+  opId: string;
+  type: RemoteOperationType;
+  lineId?: string;
+  nodeId?: string;
+  groupId?: string;
+  position?: { x: number; y: number };
+  fromPosition?: { x: number; y: number };
+  toPosition?: { x: number; y: number };
+  index?: number;
+  waypointId?: string;
+  fixed?: boolean;
+  isCollapsed?: boolean;
+  author: string;
+  seq: number;
+  basePathVersion?: number;
+  baseWaypointsVersion?: number;
 }
 
 export interface NodeGroup {
@@ -117,6 +290,7 @@ export interface CanvasState {
   showCommentPanel: boolean;
   showVersionPanel: boolean;
   showCommandPalette: boolean;
+  showDiagnostics: boolean;
   previewVersionId: string | null;
   compareVersionIds: [string, string] | null;
 }
