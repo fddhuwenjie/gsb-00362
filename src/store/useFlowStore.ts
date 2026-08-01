@@ -10,18 +10,35 @@ import {
   LINE_DEFAULTS,
   EditorMode,
   AnchorPosition,
-  LineType,
-  ArrowType,
   NodeGroup,
   Comment,
   CommentReply,
   VersionSnapshot,
   DiffResult,
+  LineDiagnostics,
+  RerouteTrigger,
 } from '@/types';
-import { addMindMapNode, mindMapLayout } from '@/utils/autoLayout';
+import { addMindMapNode, applyAutoLayout } from '@/utils/autoLayout';
 import { generateTemplate } from '@/utils/templates';
 import { generateVersionDescription, compareVersions } from '@/utils/diffUtils';
-import { findOptimalPath } from '@/utils/pathfinding';
+import {
+  NODE_PAD,
+  canonicalLineKey,
+  type Rect,
+} from '@/utils/routing';
+import {
+  normalizeWithVersions,
+  normalizeWithVersionsDiagnostics,
+  routeAndStampVersionsWithDiagnostics,
+  applyOperationsAndRoute,
+  makeWaypointId,
+  defaultRoutingVersions,
+} from '@/utils/routingVersion';
+import {
+  assembleLineDiagnostics,
+  computeNormalizedDiagnostics,
+  computeRerouteDiagnostics,
+} from '@/utils/routingDiagnostics';
 
 interface FlowState {
   diagram: Diagram;
@@ -44,6 +61,7 @@ interface FlowState {
   selectionBox: { startX: number; startY: number; endX: number; endY: number } | null;
   alignmentGuides: { vertical: number[]; horizontal: number[] };
   diffResults: DiffResult[];
+  lineDiagnostics: Map<string, LineDiagnostics>;
 
   copy: () => void;
   paste: () => void;
@@ -137,9 +155,11 @@ interface FlowState {
   removeWaypoint: (lineId: string, index: number) => void;
   updateWaypoint: (lineId: string, index: number, position: { x: number; y: number }) => void;
   recalculateLinePath: (lineId: string) => void;
-  recalculateAllLinePaths: () => void;
+  recalculateAllLinePaths: (trigger?: RerouteTrigger) => void;
+  applyRemoteOperations: (ops: import('@/types').RemoteOperation[]) => void;
 
   toggleVersionPanel: () => void;
+  toggleDiagnostics: () => void;
   setShowCommandPalette: (show: boolean) => void;
   executeCommand: (commandId: string) => void;
 }
@@ -173,6 +193,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     showCommentPanel: false,
     showVersionPanel: false,
     showCommandPalette: false,
+    showDiagnostics: false,
     previewVersionId: null,
     compareVersionIds: null,
   },
@@ -192,6 +213,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   selectionBox: null,
   alignmentGuides: { vertical: [], horizontal: [] },
   diffResults: [],
+  lineDiagnostics: new Map<string, LineDiagnostics>(),
 
   copy: () => {
     const state = get();
@@ -347,6 +369,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   setMode: (mode) => {
     const state = get();
+    get().saveHistory();
     set({
       diagram: {
         ...state.diagram,
@@ -378,7 +401,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         },
       });
     }
-    get().saveHistory();
   },
 
   addNode: (type, x, y) => {
@@ -398,6 +420,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     };
 
     const state = get();
+    get().saveHistory();
     set({
       diagram: {
         ...state.diagram,
@@ -410,7 +433,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         selectedLineIds: [],
       },
     });
-    get().saveHistory();
   },
 
   updateNode: (id, updates) => {
@@ -428,6 +450,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   deleteNode: (id) => {
     const state = get();
+    get().saveHistory();
     const nodeToDelete = state.diagram.nodes.find(n => n.id === id);
     
     let updatedNodes = state.diagram.nodes.filter((n) => n.id !== id);
@@ -472,12 +495,10 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         selectedNodeIds,
       },
     });
-    get().saveHistory();
+    get().recalculateAllLinePaths('node-delete');
   },
 
   addLine: (fromNodeId, fromAnchor, toNodeId, toAnchor) => {
-    if (fromNodeId === toNodeId) return;
-
     const state = get();
     const exists = state.diagram.lines.some(
       (l) =>
@@ -488,6 +509,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     );
 
     if (exists) return;
+
+    get().saveHistory();
 
     const newLine: FlowLine = {
       id: Math.random().toString(36).substr(2, 9),
@@ -501,21 +524,38 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       label: LINE_DEFAULTS.label,
       color: LINE_DEFAULTS.color,
       width: LINE_DEFAULTS.width,
+      waypoints: [],
+      conflicts: [],
+      routing: defaultRoutingVersions(),
     };
 
+    const updatedDiagram = {
+      ...state.diagram,
+      lines: [...state.diagram.lines, newLine],
+      updatedAt: Date.now(),
+    };
+
+    const normalized = normalizeWithVersionsDiagnostics(updatedDiagram);
+    const stamped = routeAndStampVersionsWithDiagnostics(
+      normalized.diagram,
+      [newLine.id]
+    );
+    const now = Date.now();
+    const newDiagnostics = new Map(state.lineDiagnostics);
+    for (const [id, raw] of stamped.diagnostics) {
+      const line = stamped.diagram.lines.find((l) => l.id === id);
+      if (line) newDiagnostics.set(id, assembleLineDiagnostics(line, raw, stamped.diagram.nodes, stamped.diagram.groups, 'line-add', now));
+    }
+
     set({
-      diagram: {
-        ...state.diagram,
-        lines: [...state.diagram.lines, newLine],
-        updatedAt: Date.now(),
-      },
+      diagram: stamped.diagram,
+      lineDiagnostics: newDiagnostics,
       canvas: {
         ...state.canvas,
         selectedLineIds: [newLine.id],
         selectedNodeIds: [],
       },
     });
-    get().saveHistory();
   },
 
   updateLine: (id, updates) => {
@@ -533,6 +573,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   deleteLine: (id) => {
     const state = get();
+    get().saveHistory();
     set({
       diagram: {
         ...state.diagram,
@@ -546,7 +587,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         ),
       },
     });
-    get().saveHistory();
   },
 
   selectNode: (id, multi = false) => {
@@ -662,6 +702,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     }
 
     if (type === 'waypoint' && lineId && waypointIndex !== undefined) {
+      get().saveHistory();
       set({
         isDragging: true,
         dragType: 'waypoint',
@@ -671,6 +712,10 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         draggingWaypointIndex: waypointIndex,
       });
       return;
+    }
+
+    if (type === 'node' || type === 'selection' || type === 'group') {
+      get().saveHistory();
     }
 
     set({
@@ -760,6 +805,32 @@ export const useFlowStore = create<FlowState>((set, get) => ({
           groups: updatedGroups,
         },
       });
+
+      const movedNodeIds = Array.from(state.nodeStartPositions.keys());
+      if (movedNodeIds.length > 0) {
+        const currentState = get().diagram;
+        const oldBounds = new Map<string, Rect>();
+        movedNodeIds.forEach((id) => {
+          const startPos = state.nodeStartPositions.get(id)!;
+          const node = currentState.nodes.find((n) => n.id === id);
+          if (node) {
+            oldBounds.set(id, {
+              left: startPos.x - NODE_PAD,
+              right: startPos.x + node.width + NODE_PAD,
+              top: startPos.y - NODE_PAD,
+              bottom: startPos.y + node.height + NODE_PAD,
+            });
+          }
+        });
+        const rerouted = computeRerouteDiagnostics(currentState, movedNodeIds, oldBounds, 'node-drag');
+        if (rerouted.diagnostics.size > 0) {
+          const merged = new Map(get().lineDiagnostics);
+          for (const [id, diag] of rerouted.diagnostics) merged.set(id, diag);
+          set({ diagram: rerouted.diagram, lineDiagnostics: merged });
+        } else {
+          set({ diagram: rerouted.diagram });
+        }
+      }
     } else if (state.dragType === 'line' && state.tempLine) {
       const svgPoint = screenToSvg(x, y, state.canvas);
       set({
@@ -772,6 +843,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     } else if (state.dragType === 'waypoint' && state.draggingWaypointLineId && state.draggingWaypointIndex >= 0) {
       const svgPoint = screenToSvg(x, y, state.canvas);
       get().updateWaypoint(state.draggingWaypointLineId, state.draggingWaypointIndex, svgPoint);
+      get().recalculateLinePath(state.draggingWaypointLineId);
     }
   },
 
@@ -779,12 +851,35 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const state = get();
     if (
       state.isDragging &&
-      (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group' || state.dragType === 'waypoint')
+      (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group')
     ) {
-      get().saveHistory();
-      if (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group') {
-        get().recalculateAllLinePaths();
+      const movedNodeIds = Array.from(state.nodeStartPositions.keys());
+      if (movedNodeIds.length > 0) {
+        const currentState = get().diagram;
+        const oldBounds = new Map<string, Rect>();
+        movedNodeIds.forEach((id) => {
+          const startPos = state.nodeStartPositions.get(id)!;
+          const node = currentState.nodes.find((n) => n.id === id);
+          if (node) {
+            oldBounds.set(id, {
+              left: startPos.x - NODE_PAD,
+              right: startPos.x + node.width + NODE_PAD,
+              top: startPos.y - NODE_PAD,
+              bottom: startPos.y + node.height + NODE_PAD,
+            });
+          }
+        });
+        const rerouted = computeRerouteDiagnostics(currentState, movedNodeIds, oldBounds, 'node-drag');
+        if (rerouted.diagnostics.size > 0) {
+          const merged = new Map(get().lineDiagnostics);
+          for (const [id, diag] of rerouted.diagnostics) merged.set(id, diag);
+          set({ diagram: rerouted.diagram, lineDiagnostics: merged });
+        } else {
+          set({ diagram: rerouted.diagram });
+        }
       }
+    } else if (state.isDragging && state.dragType === 'waypoint' && state.draggingWaypointLineId) {
+      get().recalculateLinePath(state.draggingWaypointLineId);
     }
     set({
       isDragging: false,
@@ -857,11 +952,14 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const previous = past.pop()!;
     const current = JSON.parse(JSON.stringify(state.diagram));
 
+    const diagResult = computeNormalizedDiagnostics(previous, 'undo-redo');
+
     set({
-      diagram: previous,
+      diagram: diagResult.diagram,
+      lineDiagnostics: diagResult.diagnostics,
       history: {
         past,
-        future: [current, ...state.history.future].slice(50),
+        future: [current, ...state.history.future].slice(0, 50),
       },
     });
   },
@@ -874,8 +972,11 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const next = future.shift()!;
     const current = JSON.parse(JSON.stringify(state.diagram));
 
+    const diagResult = computeNormalizedDiagnostics(next, 'undo-redo');
+
     set({
-      diagram: next,
+      diagram: diagResult.diagram,
+      lineDiagnostics: diagResult.diagnostics,
       history: {
         past: [...state.history.past, current].slice(-50),
         future,
@@ -886,8 +987,10 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   loadTemplate: (templateId) => {
     const diagram = generateTemplate(templateId);
     if (diagram) {
+      const result = computeNormalizedDiagnostics(diagram, 'import');
       set({
-        diagram,
+        diagram: result.diagram,
+        lineDiagnostics: result.diagnostics,
         canvas: {
           zoom: 1,
           panX: 0,
@@ -902,6 +1005,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
           showCommentPanel: false,
           showVersionPanel: false,
           showCommandPalette: false,
+          showDiagnostics: false,
           previewVersionId: null,
           compareVersionIds: null,
         },
@@ -914,8 +1018,10 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   },
 
   loadDiagram: (diagram) => {
+    const result = computeNormalizedDiagnostics(diagram, 'import');
     set({
-      diagram,
+      diagram: result.diagram,
+      lineDiagnostics: result.diagnostics,
       canvas: {
         zoom: 1,
         panX: 0,
@@ -930,6 +1036,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         showCommentPanel: false,
         showVersionPanel: false,
         showCommandPalette: false,
+        showDiagnostics: false,
         previewVersionId: null,
         compareVersionIds: null,
       },
@@ -942,17 +1049,16 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   autoLayout: (type = 'tree') => {
     const state = get();
-    const { applyAutoLayout } = require('@/utils/autoLayout');
-    const result = applyAutoLayout(state.diagram.nodes, state.diagram.lines, type);
-    set({
-      diagram: {
-        ...state.diagram,
-        nodes: result.nodes,
-        lines: result.lines,
-        updatedAt: Date.now(),
-      },
-    });
     get().saveHistory();
+    const result = applyAutoLayout(state.diagram.nodes, state.diagram.lines, type);
+    const updated = {
+      ...state.diagram,
+      nodes: result.nodes,
+      lines: result.lines,
+      updatedAt: Date.now(),
+    };
+    const routed = computeNormalizedDiagnostics(updated, 'auto-layout');
+    set({ diagram: routed.diagram, lineDiagnostics: routed.diagnostics });
   },
 
   addMindMapSibling: () => {
@@ -964,6 +1070,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const selectedNode = state.diagram.nodes.find(n => n.id === selectedId);
     if (!selectedNode) return;
 
+    get().saveHistory();
     const defaults = NODE_DEFAULTS['rounded-rect'];
     const result = addMindMapNode(
       state.diagram.nodes,
@@ -986,7 +1093,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         editingNodeId: result.newNodeId,
       },
     });
-    get().saveHistory();
   },
 
   addMindMapChild: () => {
@@ -995,6 +1101,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (state.canvas.selectedNodeIds.length !== 1) return;
 
     const selectedId = state.canvas.selectedNodeIds[0];
+
+    get().saveHistory();
     const defaults = NODE_DEFAULTS['rounded-rect'];
     const result = addMindMapNode(
       state.diagram.nodes,
@@ -1017,7 +1125,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         editingNodeId: result.newNodeId,
       },
     });
-    get().saveHistory();
   },
 
   deleteSelected: () => {
@@ -1083,6 +1190,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const version = state.diagram.versions.find(v => v.id === versionId);
     if (!version) return;
 
+    get().saveHistory();
     set({
       diagram: {
         ...state.diagram,
@@ -1098,7 +1206,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         compareVersionIds: null,
       },
     });
-    get().saveHistory();
   },
 
   compareVersions: (versionId1, versionId2) => {
@@ -1148,6 +1255,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   addComment: (targetType, targetId, content, position) => {
     const state = get();
+    get().saveHistory();
     const newComment: Comment = {
       id: Math.random().toString(36).substr(2, 9),
       author: '当前用户',
@@ -1168,7 +1276,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         updatedAt: Date.now(),
       },
     });
-    get().saveHistory();
   },
 
   updateComment: (commentId, content) => {
@@ -1280,6 +1387,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const nodes = ids.map(id => state.diagram.nodes.find(n => n.id === id)).filter(Boolean) as FlowNode[];
     if (nodes.length < 2) return;
 
+    get().saveHistory();
+
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     nodes.forEach(node => {
       minX = Math.min(minX, node.x);
@@ -1322,7 +1431,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         selectedNodeIds: [],
       },
     });
-    get().saveHistory();
+    get().recalculateAllLinePaths('group-create');
   },
 
   updateGroup: (groupId, updates) => {
@@ -1344,6 +1453,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const group = state.diagram.groups.find(g => g.id === id);
     if (!group) return;
 
+    get().saveHistory();
     const updatedNodes = state.diagram.nodes.map(n =>
       group.nodeIds.includes(n.id) ? { ...n, groupId: undefined } : n
     );
@@ -1356,7 +1466,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         updatedAt: Date.now(),
       },
     });
-    get().saveHistory();
+    get().recalculateAllLinePaths('group-delete');
   },
 
   toggleGroupCollapse: (groupId) => {
@@ -1364,20 +1474,23 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const group = state.diagram.groups.find(g => g.id === groupId);
     if (!group) return;
 
+    get().saveHistory();
     const isCollapsed = !group.isCollapsed;
 
-    set({
-      diagram: {
-        ...state.diagram,
-        groups: state.diagram.groups.map(g =>
-          g.id === groupId ? { ...g, isCollapsed } : g
-        ),
-        nodes: state.diagram.nodes.map(n =>
-          group.nodeIds.includes(n.id) ? { ...n, isCollapsed } : n
-        ),
-        updatedAt: Date.now(),
-      },
-    });
+    const updated: Diagram = {
+      ...state.diagram,
+      groups: state.diagram.groups.map(g =>
+        g.id === groupId ? { ...g, isCollapsed } : g
+      ),
+      nodes: state.diagram.nodes.map(n =>
+        group.nodeIds.includes(n.id) ? { ...n, isCollapsed } : n
+      ),
+      updatedAt: Date.now(),
+    };
+
+    const routed = computeNormalizedDiagnostics(updated, 'group-toggle');
+
+    set({ diagram: routed.diagram, lineDiagnostics: routed.diagnostics });
   },
 
   addNodesToGroup: (groupId, nodeIds) => {
@@ -1385,6 +1498,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const group = state.diagram.groups.find(g => g.id === groupId);
     if (!group) return;
 
+    get().saveHistory();
     const updatedNodes = state.diagram.nodes.map(n =>
       nodeIds.includes(n.id) ? { ...n, groupId } : n
     );
@@ -1422,6 +1536,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         updatedAt: Date.now(),
       },
     });
+    get().recalculateAllLinePaths('group-create');
   },
 
   removeNodesFromGroup: (groupId, nodeIds) => {
@@ -1430,14 +1545,16 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (!group) return;
 
     const remainingNodeIds = group.nodeIds.filter(id => !nodeIds.includes(id));
-    const updatedNodes = state.diagram.nodes.map(n =>
-      nodeIds.includes(n.id) ? { ...n, groupId: undefined } : n
-    );
 
     if (remainingNodeIds.length === 0) {
       get().deleteGroup(groupId);
       return;
     }
+
+    get().saveHistory();
+    const updatedNodes = state.diagram.nodes.map(n =>
+      nodeIds.includes(n.id) ? { ...n, groupId: undefined } : n
+    );
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     remainingNodeIds.forEach(id => {
@@ -1471,6 +1588,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         updatedAt: Date.now(),
       },
     });
+    get().recalculateAllLinePaths('group-delete');
   },
 
   addWaypoint: (lineId, position, index) => {
@@ -1478,20 +1596,37 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const line = state.diagram.lines.find(l => l.id === lineId);
     if (!line) return;
 
+    get().saveHistory();
     const waypoints = line.waypoints || [];
+    const newWaypoint = { id: makeWaypointId(), x: position.x, y: position.y, fixed: true };
     const newWaypoints = [...waypoints];
     const insertIndex = index !== undefined ? index : waypoints.length;
-    newWaypoints.splice(insertIndex, 0, position);
+    newWaypoints.splice(insertIndex, 0, newWaypoint);
 
-    set({
-      diagram: {
-        ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
-        updatedAt: Date.now(),
-      },
-    });
+    const withEdit: Diagram = {
+      ...state.diagram,
+      lines: state.diagram.lines.map(l =>
+        l.id === lineId
+          ? {
+              ...l,
+              waypoints: newWaypoints,
+              routing: {
+                ...(l.routing || defaultRoutingVersions()),
+                waypointsVersion: (l.routing?.waypointsVersion || 0) + 1,
+              },
+            }
+          : l
+      ),
+      updatedAt: Date.now(),
+    };
+    const stamped = routeAndStampVersionsWithDiagnostics(withEdit, [lineId]);
+    const now = Date.now();
+    const merged = new Map(state.lineDiagnostics);
+    for (const [id, raw] of stamped.diagnostics) {
+      const l = stamped.diagram.lines.find((x) => x.id === id);
+      if (l) merged.set(id, assembleLineDiagnostics(l, raw, stamped.diagram.nodes, stamped.diagram.groups, 'waypoint-add', now));
+    }
+    set({ diagram: stamped.diagram, lineDiagnostics: merged });
   },
 
   removeWaypoint: (lineId, index) => {
@@ -1499,17 +1634,33 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const line = state.diagram.lines.find(l => l.id === lineId);
     if (!line || !line.waypoints) return;
 
+    get().saveHistory();
     const newWaypoints = line.waypoints.filter((_, i) => i !== index);
 
-    set({
-      diagram: {
-        ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
-        updatedAt: Date.now(),
-      },
-    });
+    const withEdit: Diagram = {
+      ...state.diagram,
+      lines: state.diagram.lines.map(l =>
+        l.id === lineId
+          ? {
+              ...l,
+              waypoints: newWaypoints,
+              routing: {
+                ...(l.routing || defaultRoutingVersions()),
+                waypointsVersion: (l.routing?.waypointsVersion || 0) + 1,
+              },
+            }
+          : l
+      ),
+      updatedAt: Date.now(),
+    };
+    const stamped = routeAndStampVersionsWithDiagnostics(withEdit, [lineId]);
+    const now = Date.now();
+    const merged = new Map(state.lineDiagnostics);
+    for (const [id, raw] of stamped.diagnostics) {
+      const l = stamped.diagram.lines.find((x) => x.id === id);
+      if (l) merged.set(id, assembleLineDiagnostics(l, raw, stamped.diagram.nodes, stamped.diagram.groups, 'waypoint-remove', now));
+    }
+    set({ diagram: stamped.diagram, lineDiagnostics: merged });
   },
 
   updateWaypoint: (lineId, index, position) => {
@@ -1518,7 +1669,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (!line || !line.waypoints) return;
 
     const newWaypoints = [...line.waypoints];
-    newWaypoints[index] = position;
+    newWaypoints[index] = { ...newWaypoints[index], x: position.x, y: position.y };
 
     set({
       diagram: {
@@ -1535,41 +1686,49 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const line = state.diagram.lines.find(l => l.id === lineId);
     if (!line || line.type !== 'polyline') return;
 
-    const fromNode = state.diagram.nodes.find(n => n.id === line.fromNodeId);
-    const toNode = state.diagram.nodes.find(n => n.id === line.toNodeId);
-    if (!fromNode || !toNode) return;
+    const siblingIds = state.diagram.lines
+      .filter(l => l.type === 'polyline' && canonicalLineKey(l) === canonicalLineKey(line))
+      .map(l => l.id);
 
-    const start = {
-      x: fromNode.x + fromNode.width / 2,
-      y: fromNode.y + fromNode.height / 2,
+    const withRerouted: Diagram = {
+      ...state.diagram,
+      lines: state.diagram.lines.map(l => {
+        if (!siblingIds.includes(l.id)) return l;
+        return l;
+      }),
+      updatedAt: Date.now(),
     };
-    const end = {
-      x: toNode.x + toNode.width / 2,
-      y: toNode.y + toNode.height / 2,
-    };
-
-    const path = findOptimalPath(start, end, state.diagram.nodes, [line.fromNodeId, line.toNodeId]);
-
-    if (path.length > 2) {
-      set({
-        diagram: {
-          ...state.diagram,
-          lines: state.diagram.lines.map(l =>
-            l.id === lineId ? { ...l, waypoints: path.slice(1, -1) } : l
-          ),
-          updatedAt: Date.now(),
-        },
-      });
+    const stamped = routeAndStampVersionsWithDiagnostics(withRerouted, siblingIds);
+    const now = Date.now();
+    const merged = new Map(state.lineDiagnostics);
+    for (const [id, raw] of stamped.diagnostics) {
+      const l = stamped.diagram.lines.find((x) => x.id === id);
+      if (l) merged.set(id, assembleLineDiagnostics(l, raw, stamped.diagram.nodes, stamped.diagram.groups, 'manual-recalc', now));
     }
+    set({ diagram: stamped.diagram, lineDiagnostics: merged });
   },
 
-  recalculateAllLinePaths: () => {
+  recalculateAllLinePaths: (trigger: RerouteTrigger = 'manual-recalc') => {
     const state = get();
-    state.diagram.lines.forEach(line => {
-      if (line.type === 'polyline') {
-        get().recalculateLinePath(line.id);
-      }
+    const routed = computeNormalizedDiagnostics(state.diagram, trigger);
+    set({
+      diagram: {
+        ...routed.diagram,
+        updatedAt: Date.now(),
+      },
+      lineDiagnostics: routed.diagnostics,
     });
+  },
+
+  applyRemoteOperations: (ops) => {
+    const state = get();
+    const withVersions = state.diagram.lines.some((l) => l.routing)
+      ? state.diagram
+      : normalizeWithVersions(state.diagram);
+    const result = applyOperationsAndRoute(withVersions, ops);
+    const diagResult = computeNormalizedDiagnostics(result, 'remote-op');
+    set({ diagram: { ...diagResult.diagram, updatedAt: Date.now() }, lineDiagnostics: diagResult.diagnostics });
+    get().saveHistory();
   },
 
   selectGroup: (id, multi = false) => {
@@ -1607,6 +1766,15 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     }));
   },
 
+  toggleDiagnostics: () => {
+    set((state) => ({
+      canvas: {
+        ...state.canvas,
+        showDiagnostics: !state.canvas.showDiagnostics,
+      },
+    }));
+  },
+
   setShowCommandPalette: (show) => {
     set((state) => ({
       canvas: {
@@ -1638,6 +1806,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       'mode-mindmap': () => get().setMode('mindmap'),
       'toggle-comment-panel': () => get().toggleCommentPanel(),
       'toggle-version-panel': () => get().toggleVersionPanel(),
+      'toggle-diagnostics': () => get().toggleDiagnostics(),
       'save-version': () => get().saveVersion(),
       'create-group': () => {
         const state = get();

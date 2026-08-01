@@ -9,7 +9,7 @@ import {
   getNearestAnchor,
   getAnchorPoint,
 } from '@/utils/geometry';
-import { ANCHOR_POSITIONS, AnchorPosition } from '@/types';
+import { ANCHOR_POSITIONS } from '@/types';
 
 export function useCanvas() {
   const {
@@ -19,7 +19,6 @@ export function useCanvas() {
     dragType,
     tempLine,
     selectionBox,
-    alignmentGuides,
     selectNode,
     selectLine,
     clearSelection,
@@ -33,7 +32,6 @@ export function useCanvas() {
     setZoom,
     setEditingNode,
     setRightClick,
-    recalculateAllLinePaths,
   } = useFlowStore();
 
   const svgRef = useRef<SVGSVGElement>(null);
@@ -83,13 +81,13 @@ export function useCanvas() {
     (x: number, y: number) => {
       for (let i = diagram.lines.length - 1; i >= 0; i--) {
         const line = diagram.lines[i];
-        if (isPointNearLine({ x, y }, line, diagram.nodes, 8 / canvas.zoom)) {
+        if (isPointNearLine({ x, y }, line, diagram.nodes, 8 / canvas.zoom, diagram.groups)) {
           return line;
         }
       }
       return null;
     },
-    [diagram.lines, diagram.nodes, canvas.zoom]
+    [diagram.lines, diagram.nodes, diagram.groups, canvas.zoom]
   );
 
   const handleMouseDown = useCallback(
@@ -249,13 +247,9 @@ export function useCanvas() {
         setSelectionBox(null);
       }
 
-      if (dragType === 'node' || dragType === 'selection' || dragType === 'group') {
-        recalculateAllLinePaths();
-      }
-
       endDrag();
     },
-    [dragType, tempLine, getSvgPoint, findNodeAtPoint, addLine, setSelectionBox, recalculateAllLinePaths, endDrag]
+    [dragType, tempLine, getSvgPoint, findNodeAtPoint, addLine, setSelectionBox, endDrag]
   );
 
   const handleWheel = useCallback(

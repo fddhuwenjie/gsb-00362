@@ -1,4 +1,5 @@
-import { FlowNode, AnchorPosition, FlowLine, LineType } from '@/types';
+import { FlowNode, AnchorPosition, FlowLine, LineType, NodeGroup } from '@/types';
+import { resolveLineForRender, Point } from '@/utils/routing';
 
 export function getAnchorPoint(node: FlowNode, anchor: AnchorPosition): { x: number; y: number } {
   const centerX = node.x + node.width / 2;
@@ -36,15 +37,40 @@ export function getNearestAnchor(
   return { anchor: nearest, distance: minDistance };
 }
 
+function pointsToSvgPath(points: Point[]): string {
+  if (points.length === 0) return '';
+  let d = `M ${points[0].x} ${points[0].y}`;
+  for (let i = 1; i < points.length; i++) {
+    d += ` L ${points[i].x} ${points[i].y}`;
+  }
+  return d;
+}
+
 export function getLinePath(
   line: FlowLine,
-  nodes: FlowNode[]
-): { path: string; labelPosition: { x: number; y: number } } {
+  nodes: FlowNode[],
+  groups: NodeGroup[] = [],
+  proxyMap?: Map<string, Point>
+): { path: string; labelPosition: { x: number; y: number }; hidden: boolean; conflicts: number } {
+  if (line.type === 'polyline') {
+    const resolved = resolveLineForRender(line, nodes, groups, proxyMap);
+    if (resolved.hidden) {
+      return { path: '', labelPosition: { x: 0, y: 0 }, hidden: true, conflicts: 0 };
+    }
+    const path = pointsToSvgPath(resolved.points);
+    return {
+      path,
+      labelPosition: resolved.labelPosition,
+      hidden: false,
+      conflicts: resolved.conflicts.length,
+    };
+  }
+
   const fromNode = nodes.find(n => n.id === line.fromNodeId);
   const toNode = nodes.find(n => n.id === line.toNodeId);
 
   if (!fromNode || !toNode) {
-    return { path: '', labelPosition: { x: 0, y: 0 } };
+    return { path: '', labelPosition: { x: 0, y: 0 }, hidden: false, conflicts: 0 };
   }
 
   const start = getAnchorPoint(fromNode, line.fromAnchor);
@@ -53,53 +79,12 @@ export function getLinePath(
   const midY = (start.y + end.y) / 2;
 
   let path = '';
-  let labelPosition = { x: midX, y: midY };
-
-  if (line.waypoints && line.waypoints.length > 0 && line.type === 'polyline') {
-    const allPoints = [start, ...line.waypoints, end];
-    path = `M ${start.x} ${start.y}` + allPoints.slice(1).map(p => ` L ${p.x} ${p.y}`).join('');
-
-    const midIndex = Math.floor(allPoints.length / 2);
-    if (allPoints.length >= 2) {
-      const p1 = allPoints[midIndex - 1] || allPoints[0];
-      const p2 = allPoints[midIndex] || allPoints[allPoints.length - 1];
-      labelPosition = {
-        x: (p1.x + p2.x) / 2,
-        y: (p1.y + p2.y) / 2,
-      };
-    }
-    return { path, labelPosition };
-  }
+  const labelPosition = { x: midX, y: midY };
 
   switch (line.type) {
     case 'straight':
       path = `M ${start.x} ${start.y} L ${end.x} ${end.y}`;
       break;
-
-    case 'polyline': {
-      let points: { x: number; y: number }[] = [start];
-
-      const fromHoriz = line.fromAnchor === 'left' || line.fromAnchor === 'right';
-      const toHoriz = line.toAnchor === 'left' || line.toAnchor === 'right';
-
-      if (fromHoriz && toHoriz) {
-        const mid = (start.x + end.x) / 2;
-        points.push({ x: mid, y: start.y });
-        points.push({ x: mid, y: end.y });
-      } else if (!fromHoriz && !toHoriz) {
-        const mid = (start.y + end.y) / 2;
-        points.push({ x: start.x, y: mid });
-        points.push({ x: end.x, y: mid });
-      } else if (fromHoriz && !toHoriz) {
-        points.push({ x: end.x, y: start.y });
-      } else {
-        points.push({ x: start.x, y: end.y });
-      }
-
-      points.push(end);
-      path = `M ${start.x} ${start.y}` + points.slice(1).map(p => ` L ${p.x} ${p.y}`).join('');
-      break;
-    }
 
     case 'curve': {
       const dx = end.x - start.x;
@@ -149,6 +134,8 @@ export function getLinePath(
   return {
     path,
     labelPosition,
+    hidden: false,
+    conflicts: 0,
   };
 }
 
@@ -223,44 +210,30 @@ export function isPointNearLine(
   point: { x: number; y: number },
   line: FlowLine,
   nodes: FlowNode[],
-  threshold: number = 8
+  threshold: number = 8,
+  groups: NodeGroup[] = []
 ): boolean {
-  const fromNode = nodes.find(n => n.id === line.fromNodeId);
-  const toNode = nodes.find(n => n.id === line.toNodeId);
+  const resolved = resolveLineForRender(line, nodes, groups);
+  if (resolved.hidden || resolved.points.length < 2) return false;
 
-  if (!fromNode || !toNode) return false;
-
-  const start = getAnchorPoint(fromNode, line.fromAnchor);
-  const end = getAnchorPoint(toNode, line.toAnchor);
-
-  const A = point.x - start.x;
-  const B = point.y - start.y;
-  const C = end.x - start.x;
-  const D = end.y - start.y;
-
-  const dot = A * C + B * D;
-  const lenSq = C * C + D * D;
-  let param = -1;
-
-  if (lenSq !== 0) {
-    param = dot / lenSq;
+  for (let i = 1; i < resolved.points.length; i++) {
+    const a = resolved.points[i - 1];
+    const b = resolved.points[i];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    let t = 0;
+    if (lenSq > 0) {
+      t = ((point.x - a.x) * dx + (point.y - a.y) * dy) / lenSq;
+      t = Math.max(0, Math.min(1, t));
+    }
+    const px = a.x + t * dx;
+    const py = a.y + t * dy;
+    if (Math.hypot(point.x - px, point.y - py) <= threshold) {
+      return true;
+    }
   }
-
-  let xx, yy;
-
-  if (param < 0) {
-    xx = start.x;
-    yy = start.y;
-  } else if (param > 1) {
-    xx = end.x;
-    yy = end.y;
-  } else {
-    xx = start.x + param * C;
-    yy = start.y + param * D;
-  }
-
-  const distance = Math.hypot(point.x - xx, point.y - yy);
-  return distance <= threshold;
+  return false;
 }
 
 export function getSelectionBox(
@@ -381,7 +354,6 @@ export function getNodeShapePath(node: FlowNode): string {
 
     case 'ellipse': {
       const cx = x + width / 2;
-      const cy = y + height / 2;
       const rx = width / 2;
       const ry = height / 2;
       return `
