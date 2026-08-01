@@ -1,0 +1,77 @@
+{
+  "test-diagram": {
+    "id": "test-diagram",
+    "title": "测试图表",
+    "mode": "flowchart",
+    "nodes": [
+      {
+        "id": "node1",
+        "type": "rectangle",
+        "x": 100,
+        "y": 100,
+        "width": 140,
+        "height": 60,
+        "text": "开始",
+        "fontSize": 14,
+        "bgColor": "#ffffff",
+        "borderColor": "#1e40af",
+        "borderWidth": 2
+      }
+    ],
+    "lines": [],
+    "createdAt": 1234567890,
+    "updatedAt": 1234567890,
+    "savedAt": "2026-06-04T01:20:30.876Z"
+  },
+  "test1": {
+    "id": "test1",
+    "title": "Test",
+    "mode": "flowchart",
+    "nodes": [
+      {
+        "id": "n1",
+        "type": "rectangle",
+        "x": 100,
+        "y": 100,
+        "width": 140,
+        "height": 60,
+        "text": "Hello",
+        "fontSize": 14,
+        "bgColor": "#fff",
+        "borderColor": "#000",
+        "borderWidth": 2
+      }
+    ],
+    "lines": [],
+    "createdAt": 1000,
+    "updatedAt": 1000,
+    "savedAt": "2026-06-04T01:41:20.378Z"
+  },
+  "test": {
+    "id": "test",
+    "title": "Test",
+    "mode": "flowchart",
+    "nodes": [
+      {
+        "id": "n1",
+        "type": "rectangle",
+        "x": 100,
+        "y": 100,
+        "width": 140,
+        "height": 60,
+        "text": "Hello",
+        "fontSize": 14,
+        "bgColor": "#fff",
+        "borderColor": "#000",
+        "borderWidth": 2
+      }
+    ],
+    "lines": [],
+    "groups": [],
+    "versions": [],
+    "comments": [],
+    "createdAt": 1000,
+    "updatedAt": 1000,
+    "savedAt": "2026-06-04T02:56:43.970Z"
+  }
+}
