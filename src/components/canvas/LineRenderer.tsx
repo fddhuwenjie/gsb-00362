@@ -1,12 +1,15 @@
 import React, { useState } from 'react';
-import { X } from 'lucide-react';
-import { FlowLine, FlowNode } from '@/types';
-import { getLinePath, getAnchorPoint } from '@/utils/geometry';
+import { X, Lock } from 'lucide-react';
+import { FlowLine, FlowNode, NodeGroup } from '@/types';
+import { getLinePath } from '@/utils/geometry';
 import { useFlowStore } from '@/store/useFlowStore';
+import type { Point } from '@/utils/routing';
 
 interface LineRendererProps {
   line: FlowLine;
   nodes: FlowNode[];
+  groups: NodeGroup[];
+  proxyMap?: Map<string, Point>;
   isSelected: boolean;
   zoom: number;
   interactive?: boolean;
@@ -45,12 +48,19 @@ function ArrowMarker({ id, type, color }: { id: string; type: 'solid' | 'hollow'
   );
 }
 
-export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelected, zoom, interactive = true }) => {
+export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, groups, proxyMap, isSelected, zoom, interactive = true }) => {
   const { selectLine, updateLine, startDrag, addWaypoint, removeWaypoint } = useFlowStore();
   const [isEditingLabel, setIsEditingLabel] = useState(false);
   const [labelText, setLabelText] = useState(line.label);
 
-  const { path, labelPosition } = getLinePath(line, nodes);
+  const { path, labelPosition, hidden, conflicts } = getLinePath(line, nodes, groups, proxyMap);
+
+  if (hidden || !path) {
+    return null;
+  }
+
+  const hasConflict = conflicts > 0 || (line.conflicts && line.conflicts.length > 0);
+  const lineColor = hasConflict ? '#ef4444' : line.color;
 
   const markerEndId = line.arrowEnd !== 'none' ? `arrow-end-${line.id}` : '';
   const markerStartId = line.arrowStart !== 'none' ? `arrow-start-${line.id}` : '';
@@ -79,25 +89,15 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
   const handleLineDoubleClick = (e: React.MouseEvent) => {
     if (!interactive || line.type !== 'polyline') return;
     e.stopPropagation();
-    const svgPoint = (e.target as SVGPathElement).ownerSVGElement?.createSVGPoint();
-    if (svgPoint) {
+    const svg = (e.target as SVGPathElement).ownerSVGElement;
+    const svgPoint = svg?.createSVGPoint();
+    if (svgPoint && svg) {
       svgPoint.x = e.clientX;
       svgPoint.y = e.clientY;
-      const ctm = (e.target as SVGPathElement).ownerSVGElement?.getScreenCTM();
+      const ctm = svg.getScreenCTM();
       if (ctm) {
         const point = svgPoint.matrixTransform(ctm.inverse());
-        const fromNode = nodes.find(n => n.id === line.fromNodeId);
-        const toNode = nodes.find(n => n.id === line.toNodeId);
-        if (fromNode && toNode) {
-          const start = getAnchorPoint(fromNode, line.fromAnchor);
-          const end = getAnchorPoint(toNode, line.toAnchor);
-          const dx = end.x - start.x;
-          const dy = end.y - start.y;
-          const dist = Math.hypot(dx, dy);
-          const t = ((point.x - start.x) * dx / (dist * dist)) + ((point.y - start.y) * dy / (dist * dist));
-          const clampedT = Math.max(0.1, Math.min(0.9, t));
-          addWaypoint(line.id, { x: point.x, y: point.y });
-        }
+        addWaypoint(line.id, { x: point.x, y: point.y });
       }
     }
   };
@@ -143,8 +143,9 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
       <path
         d={path}
         fill="none"
-        stroke={isSelected ? '#3b82f6' : line.color}
+        stroke={isSelected ? '#3b82f6' : lineColor}
         strokeWidth={isSelected ? line.width + 1 : line.width}
+        strokeDasharray={hasConflict ? '6,3' : undefined}
         markerEnd={markerEndId ? `url(#${markerEndId})` : ''}
         markerStart={markerStartId ? `url(#${markerStartId})` : ''}
         className="transition-colors duration-150"
@@ -152,20 +153,31 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
         onDoubleClick={interactive ? handleLineDoubleClick : undefined}
       />
 
-      {interactive && isSelected && line.type === 'polyline' && line.waypoints && line.waypoints.map((wp, index) => (
+      {interactive && isSelected && line.type === 'polyline' && line.waypoints && line.waypoints.map((wp, index) => {
+        const wpColor = wp.conflict ? '#ef4444' : wp.fixed ? '#f59e0b' : '#3b82f6';
+        return (
         <g key={index} transform={`translate(${wp.x}, ${wp.y})`}>
           <rect
             x={-waypointSize}
             y={-waypointSize}
             width={waypointSize * 2}
             height={waypointSize * 2}
-            fill="#ffffff"
-            stroke="#3b82f6"
+            fill={wp.conflict ? '#fee2e2' : '#ffffff'}
+            stroke={wpColor}
             strokeWidth={2 / zoom}
             rx={2 / zoom}
             style={{ cursor: 'move', pointerEvents: 'auto' }}
             onMouseDown={(e) => handleWaypointMouseDown(index, e)}
           />
+          {wp.fixed && (
+            <Lock
+              x={-waypointSize / 2}
+              y={-waypointSize / 2}
+              width={waypointSize}
+              height={waypointSize}
+              color={wpColor}
+            />
+          )}
           <rect
             x={buttonSize / 2}
             y={-buttonSize}
@@ -184,7 +196,8 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
             color="#ffffff"
           />
         </g>
-      ))}
+        );
+      })}
 
       {line.label && (
         <g className="line-label">

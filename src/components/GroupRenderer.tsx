@@ -2,6 +2,7 @@ import React from 'react';
 import { ChevronDown, ChevronRight, X } from 'lucide-react';
 import { NodeGroup } from '@/types';
 import { useFlowStore } from '@/store/useFlowStore';
+import { COLLAPSED_GROUP_HEIGHT } from '@/utils/routing';
 
 interface GroupRendererProps {
   group: NodeGroup;
@@ -11,12 +12,11 @@ interface GroupRendererProps {
   diffType?: 'added' | 'removed' | 'modified' | 'moved' | null;
 }
 
-export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected, zoom, interactive = true, diffType = null }) => {
+export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected, interactive = true }) => {
   const {
     selectGroup,
     toggleGroupCollapse,
     startDrag,
-    updateGroup,
     deleteGroup,
   } = useFlowStore();
 
@@ -46,9 +46,10 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
     }
   };
 
-  const headerHeight = 28 / zoom;
-  const fontSize = 12 / zoom;
-  const iconSize = 14 / zoom;
+  const headerHeight = 28;
+  const fontSize = 12;
+  const iconSize = 14;
+  const collapsedHeight = COLLAPSED_GROUP_HEIGHT;
 
   if (group.isCollapsed) {
     return (
@@ -61,11 +62,11 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
           x={group.x}
           y={group.y}
           width={group.width}
-          height={headerHeight + 10 / zoom}
-          rx={6 / zoom}
+          height={collapsedHeight}
+          rx={6}
           fill={`${group.color}20`}
           stroke={group.color}
-          strokeWidth={isSelected ? 3 / zoom : 2 / zoom}
+          strokeWidth={isSelected ? 3 : 2}
           strokeDasharray={isSelected ? 'none' : '8,4'}
           className="transition-colors duration-150"
           style={{
@@ -76,7 +77,7 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
           onMouseDown={interactive ? handleMouseDown : undefined}
         />
 
-        <g transform={`translate(${group.x + 8 / zoom}, ${group.y + headerHeight / 2})`}>
+        <g transform={`translate(${group.x + 8}, ${group.y + headerHeight / 2})`}>
           <g
             onClick={interactive ? handleToggleCollapse : undefined}
             style={{ cursor: 'pointer', pointerEvents: 'auto' }}
@@ -102,7 +103,7 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
         </g>
 
         <text
-          x={group.x + 28 / zoom}
+          x={group.x + 28}
           y={group.y + headerHeight / 2 + fontSize / 3}
           fontSize={fontSize}
           fill="#374151"
@@ -116,24 +117,24 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
         </text>
 
         {interactive && isSelected && (
-          <g transform={`translate(${group.x + group.width - 24 / zoom}, ${group.y + 4 / zoom})`}>
+          <g transform={`translate(${group.x + group.width - 24}, ${group.y + 4})`}>
             <rect
               x={0}
               y={0}
-              width={20 / zoom}
-              height={20 / zoom}
-              rx={4 / zoom}
+              width={20}
+              height={20}
+              rx={4}
               fill="#ffffff"
               stroke="#e5e7eb"
-              strokeWidth={1 / zoom}
+              strokeWidth={1}
               style={{ cursor: 'pointer', pointerEvents: 'auto' }}
               onClick={handleDelete}
             />
             <X
-              x={3 / zoom}
-              y={3 / zoom}
-              width={14 / zoom}
-              height={14 / zoom}
+              x={3}
+              y={3}
+              width={14}
+              height={14}
               color="#6b7280"
             />
           </g>
@@ -153,10 +154,10 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
         y={group.y}
         width={group.width}
         height={group.height}
-        rx={8 / zoom}
+        rx={8}
         fill={`${group.color}10`}
         stroke={group.color}
-        strokeWidth={isSelected ? 3 / zoom : 2 / zoom}
+        strokeWidth={isSelected ? 3 : 2}
         strokeDasharray={isSelected ? 'none' : '8,4'}
         className="transition-colors duration-150"
         style={{
@@ -172,13 +173,13 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
         y={group.y}
         width={group.width}
         height={headerHeight}
-        rx={[8 / zoom, 8 / zoom, 0, 0] as any}
+        rx={8}
         fill={`${group.color}30`}
         stroke="none"
         style={{ pointerEvents: 'none' }}
       />
 
-      <g transform={`translate(${group.x + 8 / zoom}, ${group.y + headerHeight / 2})`}>
+      <g transform={`translate(${group.x + 8}, ${group.y + headerHeight / 2})`}>
         <g
           onClick={interactive ? handleToggleCollapse : undefined}
           style={{ cursor: 'pointer', pointerEvents: 'auto' }}
@@ -204,7 +205,7 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
       </g>
 
       <text
-        x={group.x + 28 / zoom}
+        x={group.x + 28}
         y={group.y + headerHeight / 2 + fontSize / 3}
         fontSize={fontSize}
         fill="#374151"
@@ -218,24 +219,24 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
       </text>
 
       {interactive && isSelected && (
-        <g transform={`translate(${group.x + group.width - 24 / zoom}, ${group.y + 4 / zoom})`}>
+        <g transform={`translate(${group.x + group.width - 24}, ${group.y + 4})`}>
           <rect
             x={0}
             y={0}
-            width={20 / zoom}
-            height={20 / zoom}
-            rx={4 / zoom}
+            width={20}
+            height={20}
+            rx={4}
             fill="#ffffff"
             stroke="#e5e7eb"
-            strokeWidth={1 / zoom}
+            strokeWidth={1}
             style={{ cursor: 'pointer', pointerEvents: 'auto' }}
             onClick={handleDelete}
           />
           <X
-            x={3 / zoom}
-            y={3 / zoom}
-            width={14 / zoom}
-            height={14 / zoom}
+            x={3}
+            y={3}
+            width={14}
+            height={14}
             color="#6b7280"
           />
         </g>
