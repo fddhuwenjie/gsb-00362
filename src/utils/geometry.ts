@@ -16,6 +16,30 @@ export function getAnchorPoint(node: FlowNode, anchor: AnchorPosition): { x: num
   }
 }
 
+/** Midpoint (by arc length) of a route polyline, used to position labels. */
+export function routePolylineMidpoint(points: { x: number; y: number }[]): { x: number; y: number } {
+  if (points.length === 0) return { x: 0, y: 0 };
+  if (points.length === 1) return points[0];
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    total += Math.abs(points[i].x - points[i - 1].x) + Math.abs(points[i].y - points[i - 1].y);
+  }
+  const half = total / 2;
+  let acc = 0;
+  for (let i = 1; i < points.length; i++) {
+    const seg = Math.abs(points[i].x - points[i - 1].x) + Math.abs(points[i].y - points[i - 1].y);
+    if (acc + seg >= half) {
+      const t = seg === 0 ? 0 : (half - acc) / seg;
+      return {
+        x: points[i - 1].x + (points[i].x - points[i - 1].x) * t,
+        y: points[i - 1].y + (points[i].y - points[i - 1].y) * t,
+      };
+    }
+    acc += seg;
+  }
+  return points[points.length - 1];
+}
+
 export function getNearestAnchor(
   node: FlowNode,
   point: { x: number; y: number }
@@ -54,6 +78,14 @@ export function getLinePath(
 
   let path = '';
   let labelPosition = { x: midX, y: midY };
+
+  // Prefer the deterministic orthogonal route computed by the router.
+  if (line.routePoints && line.routePoints.length >= 2) {
+    const pts = line.routePoints;
+    path = `M ${pts[0].x} ${pts[0].y}` + pts.slice(1).map(p => ` L ${p.x} ${p.y}`).join('');
+    labelPosition = routePolylineMidpoint(pts);
+    return { path, labelPosition };
+  }
 
   if (line.waypoints && line.waypoints.length > 0 && line.type === 'polyline') {
     const allPoints = [start, ...line.waypoints, end];

@@ -108,7 +108,37 @@ function isLineModified(lineA: FlowLine, lineB: FlowLine): boolean {
     lineA.arrowStart !== lineB.arrowStart ||
     lineA.arrowEnd !== lineB.arrowEnd ||
     lineA.fromAnchor !== lineB.fromAnchor ||
-    lineA.toAnchor !== lineB.toAnchor;
+    lineA.toAnchor !== lineB.toAnchor ||
+    !!lineA.degraded !== !!lineB.degraded ||
+    lineA.pathHash !== lineB.pathHash ||
+    lineA.routeVersion !== lineB.routeVersion ||
+    lineA.waypointVersion !== lineB.waypointVersion ||
+    !pointsEqual(lineA.waypoints, lineB.waypoints) ||
+    !pointsEqual(lineA.routePoints, lineB.routePoints) ||
+    !numbersEqual(lineA.conflictWaypoints, lineB.conflictWaypoints);
+}
+
+function pointsEqual(
+  a?: { x: number; y: number }[],
+  b?: { x: number; y: number }[]
+): boolean {
+  const la = a?.length ?? 0;
+  const lb = b?.length ?? 0;
+  if (la !== lb) return false;
+  for (let i = 0; i < la; i++) {
+    if (a![i].x !== b![i].x || a![i].y !== b![i].y) return false;
+  }
+  return true;
+}
+
+function numbersEqual(a?: number[], b?: number[]): boolean {
+  const la = a?.length ?? 0;
+  const lb = b?.length ?? 0;
+  if (la !== lb) return false;
+  for (let i = 0; i < la; i++) {
+    if (a![i] !== b![i]) return false;
+  }
+  return true;
 }
 
 export function formatTimestamp(timestamp: number): string {
@@ -153,7 +183,7 @@ export function generateVersionDescription(
   if (addedLines < 0) actions.push(`删除 ${Math.abs(addedLines)} 条连线`);
 
   if (actions.length === 0) {
-    const movedCount = newNodes.filter((n, i) => {
+    const movedCount = newNodes.filter((n) => {
       const oldNode = oldNodes.find(on => on.id === n.id);
       return oldNode && (oldNode.x !== n.x || oldNode.y !== n.y);
     }).length;

@@ -5,6 +5,7 @@ import { PropertyPanel } from '@/components/toolbar/PropertyPanel';
 import { Canvas } from '@/components/canvas/Canvas';
 import { VersionPanel } from '@/components/panels/VersionPanel';
 import { CommentPanel } from '@/components/panels/CommentPanel';
+import { DiagnosticsPanel } from '@/components/panels/DiagnosticsPanel';
 import { CommandPalette } from '@/components/CommandPalette';
 import { useFlowStore } from '@/store/useFlowStore';
 
@@ -23,6 +24,9 @@ export const EditorPage: React.FC = () => {
         </div>
 
         <div className="flex h-full">
+          {canvas.showDiagnostics && (
+            <DiagnosticsPanel />
+          )}
           {canvas.showVersionPanel && (
             <div className="w-80 border-l border-gray-200 bg-white">
               <VersionPanel />
@@ -33,7 +37,7 @@ export const EditorPage: React.FC = () => {
               <CommentPanel />
             </div>
           )}
-          {!canvas.showVersionPanel && !canvas.showCommentPanel && (
+          {!canvas.showVersionPanel && !canvas.showCommentPanel && !canvas.showDiagnostics && (
             <PropertyPanel />
           )}
         </div>

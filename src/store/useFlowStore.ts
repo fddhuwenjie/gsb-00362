@@ -18,21 +18,32 @@ import {
   VersionSnapshot,
   DiffResult,
 } from '@/types';
-import { addMindMapNode, mindMapLayout } from '@/utils/autoLayout';
+import { addMindMapNode, mindMapLayout, applyAutoLayout } from '@/utils/autoLayout';
 import { generateTemplate } from '@/utils/templates';
 import { generateVersionDescription, compareVersions } from '@/utils/diffUtils';
-import { findOptimalPath } from '@/utils/pathfinding';
+import { assignVersions, assignVersionsIncremental } from '@/utils/routeVersion';
+import {
+  computeRouteDiagnostics,
+  explainLine,
+  RouteDiagnostics,
+  LineRoutingDiagnostics,
+} from '@/utils/routing';
+import { RouteTriggerSource } from '@/types';
 
 interface FlowState {
   diagram: Diagram;
   canvas: CanvasState;
   history: HistoryState;
+  /** Last committed diagram snapshot – the baseline for the next undo entry. */
+  committed: Diagram | null;
   isDragging: boolean;
   dragType: 'node' | 'canvas' | 'selection' | 'line' | 'anchor' | 'group' | 'waypoint' | null;
   dragStartX: number;
   dragStartY: number;
   nodeStartPositions: Map<string, { x: number; y: number }>;
   groupStartPositions: Map<string, { x: number; y: number }>;
+  /** Snapshot of nodes captured at drag start, used for incremental re-routing. */
+  dragStartNodes: FlowNode[];
   draggingWaypointIndex: number;
   draggingWaypointLineId: string | null;
   tempLine: {
@@ -44,6 +55,14 @@ interface FlowState {
   selectionBox: { startX: number; startY: number; endX: number; endY: number } | null;
   alignmentGuides: { vertical: number[]; horizontal: number[] };
   diffResults: DiffResult[];
+  /**
+   * Route diagnostics keyed by line id. Kept OUTSIDE the diagram so it never
+   * enters export bytes or the undo history. Captured from the actual routing
+   * pass whenever paths are (re)computed.
+   */
+  lineDiagnostics: RouteDiagnostics;
+  /** Source of the most recent routing recompute (for the panel to display). */
+  lastRouteTrigger: RouteTriggerSource;
 
   copy: () => void;
   paste: () => void;
@@ -138,6 +157,14 @@ interface FlowState {
   updateWaypoint: (lineId: string, index: number, position: { x: number; y: number }) => void;
   recalculateLinePath: (lineId: string) => void;
   recalculateAllLinePaths: () => void;
+  recalculateAffectedPaths: (prevNodes: FlowNode[]) => void;
+
+  /** Toggle the routing diagnostics panel/overlay. Never affects the diagram. */
+  toggleDiagnostics: () => void;
+  /** Recompute the full diagnostics map from the current diagram (same engine). */
+  refreshDiagnostics: (trigger?: RouteTriggerSource) => void;
+  /** Get (lazily computing if needed) the explanation for one line. */
+  getLineDiagnostics: (lineId: string) => LineRoutingDiagnostics | null;
 
   toggleVersionPanel: () => void;
   setShowCommandPalette: (show: boolean) => void;
@@ -157,8 +184,10 @@ const createInitialDiagram = (): Diagram => ({
   updatedAt: Date.now(),
 });
 
-export const useFlowStore = create<FlowState>((set, get) => ({
-  diagram: createInitialDiagram(),
+export const useFlowStore = create<FlowState>((set, get) => {
+  const initialDiagram = createInitialDiagram();
+  return ({
+  diagram: initialDiagram,
   canvas: {
     zoom: 1,
     panX: 0,
@@ -175,23 +204,28 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     showCommandPalette: false,
     previewVersionId: null,
     compareVersionIds: null,
+    showDiagnostics: false,
   },
   history: {
     past: [],
     future: [],
   },
+  committed: JSON.parse(JSON.stringify(initialDiagram)),
   isDragging: false,
   dragType: null,
   dragStartX: 0,
   dragStartY: 0,
   nodeStartPositions: new Map(),
   groupStartPositions: new Map(),
+  dragStartNodes: [],
   draggingWaypointIndex: -1,
   draggingWaypointLineId: null,
   tempLine: null,
   selectionBox: null,
   alignmentGuides: { vertical: [], horizontal: [] },
   diffResults: [],
+  lineDiagnostics: {},
+  lastRouteTrigger: 'none',
 
   copy: () => {
     const state = get();
@@ -503,10 +537,13 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       width: LINE_DEFAULTS.width,
     };
 
+    const allLines = [...state.diagram.lines, newLine];
+    const routedLines = assignVersions({ nodes: state.diagram.nodes, groups: state.diagram.groups, lines: allLines });
+
     set({
       diagram: {
         ...state.diagram,
-        lines: [...state.diagram.lines, newLine],
+        lines: routedLines,
         updatedAt: Date.now(),
       },
       canvas: {
@@ -516,6 +553,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       },
     });
     get().saveHistory();
+    get().refreshDiagnostics('add-line');
   },
 
   updateLine: (id, updates) => {
@@ -680,6 +718,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       dragStartY: y,
       nodeStartPositions,
       groupStartPositions,
+      dragStartNodes: state.diagram.nodes,
     });
   },
 
@@ -760,6 +799,9 @@ export const useFlowStore = create<FlowState>((set, get) => ({
           groups: updatedGroups,
         },
       });
+      // Live incremental re-routing: only edges whose bounding box is affected
+      // by the moved nodes are recomputed against the drag-start snapshot.
+      get().recalculateAffectedPaths(state.dragStartNodes);
     } else if (state.dragType === 'line' && state.tempLine) {
       const svgPoint = screenToSvg(x, y, state.canvas);
       set({
@@ -781,16 +823,19 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       state.isDragging &&
       (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group' || state.dragType === 'waypoint')
     ) {
-      get().saveHistory();
       if (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group') {
-        get().recalculateAllLinePaths();
+        // Final incremental re-route against the drag-start snapshot so only
+        // affected edges are recomputed; unrelated edges keep their route.
+        get().recalculateAffectedPaths(state.dragStartNodes);
       }
+      get().saveHistory();
     }
     set({
       isDragging: false,
       dragType: null,
       nodeStartPositions: new Map(),
       groupStartPositions: new Map(),
+      dragStartNodes: [],
       draggingWaypointIndex: -1,
       draggingWaypointLineId: null,
       tempLine: null,
@@ -840,12 +885,16 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   saveHistory: () => {
     const state = get();
-    const diagramCopy = JSON.parse(JSON.stringify(state.diagram));
+    // Push the previously committed snapshot onto the undo stack, then adopt the
+    // current diagram as the new committed baseline. This keeps the model
+    // correct even though callers invoke saveHistory *after* mutating.
+    const committed = state.committed ?? state.diagram;
     set({
       history: {
-        past: [...state.history.past, diagramCopy].slice(-50),
+        past: [...state.history.past, committed].slice(-50),
         future: [],
       },
+      committed: JSON.parse(JSON.stringify(state.diagram)),
     });
   },
 
@@ -855,13 +904,14 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const past = [...state.history.past];
     const previous = past.pop()!;
-    const current = JSON.parse(JSON.stringify(state.diagram));
+    const current = state.committed ?? JSON.parse(JSON.stringify(state.diagram));
 
     set({
-      diagram: previous,
+      diagram: JSON.parse(JSON.stringify(previous)),
+      committed: JSON.parse(JSON.stringify(previous)),
       history: {
         past,
-        future: [current, ...state.history.future].slice(50),
+        future: [current, ...state.history.future].slice(0, 50),
       },
     });
   },
@@ -872,10 +922,11 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const future = [...state.history.future];
     const next = future.shift()!;
-    const current = JSON.parse(JSON.stringify(state.diagram));
+    const current = state.committed ?? JSON.parse(JSON.stringify(state.diagram));
 
     set({
-      diagram: next,
+      diagram: JSON.parse(JSON.stringify(next)),
+      committed: JSON.parse(JSON.stringify(next)),
       history: {
         past: [...state.history.past, current].slice(-50),
         future,
@@ -904,11 +955,13 @@ export const useFlowStore = create<FlowState>((set, get) => ({
           showCommandPalette: false,
           previewVersionId: null,
           compareVersionIds: null,
+          showDiagnostics: false,
         },
         history: {
           past: [],
           future: [],
         },
+        committed: JSON.parse(JSON.stringify(diagram)),
       });
     }
   },
@@ -932,27 +985,30 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         showCommandPalette: false,
         previewVersionId: null,
         compareVersionIds: null,
+        showDiagnostics: false,
       },
       history: {
         past: [],
         future: [],
       },
+      committed: JSON.parse(JSON.stringify(diagram)),
     });
   },
 
   autoLayout: (type = 'tree') => {
     const state = get();
-    const { applyAutoLayout } = require('@/utils/autoLayout');
     const result = applyAutoLayout(state.diagram.nodes, state.diagram.lines, type);
+    const routedLines = assignVersions({ nodes: result.nodes, groups: state.diagram.groups, lines: result.lines });
     set({
       diagram: {
         ...state.diagram,
         nodes: result.nodes,
-        lines: result.lines,
+        lines: routedLines,
         updatedAt: Date.now(),
       },
     });
     get().saveHistory();
+    get().refreshDiagnostics('auto-layout');
   },
 
   addMindMapSibling: () => {
@@ -1366,18 +1422,27 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const isCollapsed = !group.isCollapsed;
 
+    const nextGroups = state.diagram.groups.map(g =>
+      g.id === groupId ? { ...g, isCollapsed } : g
+    );
+    const nextNodes = state.diagram.nodes.map(n =>
+      group.nodeIds.includes(n.id) ? { ...n, isCollapsed } : n
+    );
+    // Collapsing/expanding changes proxy ports for external edges, so re-route
+    // the whole diagram to converge external edges onto the stable proxy port.
+    const nextLines = assignVersions({ nodes: nextNodes, groups: nextGroups, lines: state.diagram.lines });
+
     set({
       diagram: {
         ...state.diagram,
-        groups: state.diagram.groups.map(g =>
-          g.id === groupId ? { ...g, isCollapsed } : g
-        ),
-        nodes: state.diagram.nodes.map(n =>
-          group.nodeIds.includes(n.id) ? { ...n, isCollapsed } : n
-        ),
+        groups: nextGroups,
+        nodes: nextNodes,
+        lines: nextLines,
         updatedAt: Date.now(),
       },
     });
+    get().saveHistory();
+    get().refreshDiagnostics('group-collapse');
   },
 
   addNodesToGroup: (groupId, nodeIds) => {
@@ -1483,15 +1548,18 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const insertIndex = index !== undefined ? index : waypoints.length;
     newWaypoints.splice(insertIndex, 0, position);
 
+    const updatedLines = state.diagram.lines.map(l =>
+      l.id === lineId ? { ...l, waypoints: newWaypoints, waypointVersion: (l.waypointVersion ?? 0) + 1 } : l
+    );
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
+        lines: assignVersions({ nodes: state.diagram.nodes, groups: state.diagram.groups, lines: updatedLines }),
         updatedAt: Date.now(),
       },
     });
+    get().saveHistory();
+    get().refreshDiagnostics('waypoint');
   },
 
   removeWaypoint: (lineId, index) => {
@@ -1501,15 +1569,18 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const newWaypoints = line.waypoints.filter((_, i) => i !== index);
 
+    const updatedLines = state.diagram.lines.map(l =>
+      l.id === lineId ? { ...l, waypoints: newWaypoints, waypointVersion: (l.waypointVersion ?? 0) + 1 } : l
+    );
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
+        lines: assignVersions({ nodes: state.diagram.nodes, groups: state.diagram.groups, lines: updatedLines }),
         updatedAt: Date.now(),
       },
     });
+    get().saveHistory();
+    get().refreshDiagnostics('waypoint');
   },
 
   updateWaypoint: (lineId, index, position) => {
@@ -1520,56 +1591,81 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const newWaypoints = [...line.waypoints];
     newWaypoints[index] = position;
 
+    const updatedLines = state.diagram.lines.map(l =>
+      l.id === lineId ? { ...l, waypoints: newWaypoints, waypointVersion: (l.waypointVersion ?? 0) + 1 } : l
+    );
+    // Only re-route this line; other edges are unaffected by a moved waypoint.
+    const routed = assignVersions({
+      nodes: state.diagram.nodes,
+      groups: state.diagram.groups,
+      lines: updatedLines.filter(l => l.id === lineId),
+    })[0];
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
+        lines: updatedLines.map(l => (l.id === lineId && routed ? routed : l)),
       },
     });
+    get().refreshDiagnostics('waypoint');
   },
 
   recalculateLinePath: (lineId) => {
     const state = get();
     const line = state.diagram.lines.find(l => l.id === lineId);
-    if (!line || line.type !== 'polyline') return;
+    if (!line) return;
 
-    const fromNode = state.diagram.nodes.find(n => n.id === line.fromNodeId);
-    const toNode = state.diagram.nodes.find(n => n.id === line.toNodeId);
-    if (!fromNode || !toNode) return;
+    const routed = assignVersions({
+      nodes: state.diagram.nodes,
+      groups: state.diagram.groups,
+      lines: state.diagram.lines.filter(l => l.id === lineId),
+    });
+    const updated = routed[0];
+    if (!updated) return;
 
-    const start = {
-      x: fromNode.x + fromNode.width / 2,
-      y: fromNode.y + fromNode.height / 2,
-    };
-    const end = {
-      x: toNode.x + toNode.width / 2,
-      y: toNode.y + toNode.height / 2,
-    };
-
-    const path = findOptimalPath(start, end, state.diagram.nodes, [line.fromNodeId, line.toNodeId]);
-
-    if (path.length > 2) {
-      set({
-        diagram: {
-          ...state.diagram,
-          lines: state.diagram.lines.map(l =>
-            l.id === lineId ? { ...l, waypoints: path.slice(1, -1) } : l
-          ),
-          updatedAt: Date.now(),
-        },
-      });
-    }
+    set({
+      diagram: {
+        ...state.diagram,
+        lines: state.diagram.lines.map(l => (l.id === lineId ? updated : l)),
+        updatedAt: Date.now(),
+      },
+    });
   },
 
   recalculateAllLinePaths: () => {
     const state = get();
-    state.diagram.lines.forEach(line => {
-      if (line.type === 'polyline') {
-        get().recalculateLinePath(line.id);
-      }
+    const lines = assignVersions({ nodes: state.diagram.nodes, groups: state.diagram.groups, lines: state.diagram.lines });
+    set({
+      diagram: {
+        ...state.diagram,
+        lines,
+        updatedAt: Date.now(),
+      },
     });
+    get().refreshDiagnostics('full-recalc');
+  },
+
+  /**
+   * Incremental, version-aware re-routing after a node/group move. Only lines
+   * whose bounding box is affected by the changed nodes are recomputed and
+   * version-bumped; unrelated lines keep their existing route object and
+   * version fields untouched.
+   */
+  recalculateAffectedPaths: (prevNodes) => {
+    const state = get();
+    const lines = assignVersionsIncremental(prevNodes, {
+      nodes: state.diagram.nodes,
+      groups: state.diagram.groups,
+      lines: state.diagram.lines,
+    });
+    if (lines === state.diagram.lines) return;
+    set({
+      diagram: {
+        ...state.diagram,
+        lines,
+        updatedAt: Date.now(),
+      },
+    });
+    get().refreshDiagnostics('drag');
   },
 
   selectGroup: (id, multi = false) => {
@@ -1607,6 +1703,50 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     }));
   },
 
+  toggleDiagnostics: () => {
+    const state = get();
+    const showDiagnostics = !state.canvas.showDiagnostics;
+    // Opening the panel refreshes the diagnostics from the current diagram so
+    // the explanation always reflects the real, current routing.
+    const lineDiagnostics = showDiagnostics
+      ? computeRouteDiagnostics(state.diagram.nodes, state.diagram.groups, state.diagram.lines)
+      : state.lineDiagnostics;
+    set({
+      canvas: { ...state.canvas, showDiagnostics },
+      lineDiagnostics,
+    });
+  },
+
+  refreshDiagnostics: (trigger) => {
+    const state = get();
+    // Only recompute when the panel is open (diagnostics are purely derived).
+    if (!state.canvas.showDiagnostics) {
+      if (trigger) set({ lastRouteTrigger: trigger });
+      return;
+    }
+    const lineDiagnostics = computeRouteDiagnostics(
+      state.diagram.nodes,
+      state.diagram.groups,
+      state.diagram.lines
+    );
+    set({ lineDiagnostics, lastRouteTrigger: trigger ?? state.lastRouteTrigger });
+  },
+
+  getLineDiagnostics: (lineId) => {
+    const state = get();
+    const existing = state.lineDiagnostics[lineId];
+    if (existing) return existing;
+    // Lazily explain via the identical engine (e.g. after loading an export).
+    const diag = explainLine(lineId, state.diagram.nodes, state.diagram.groups, state.diagram.lines);
+    if (diag) {
+      set({
+        lineDiagnostics: { ...state.lineDiagnostics, [lineId]: diag },
+        lastRouteTrigger: 'explain',
+      });
+    }
+    return diag;
+  },
+
   setShowCommandPalette: (show) => {
     set((state) => ({
       canvas: {
@@ -1638,6 +1778,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       'mode-mindmap': () => get().setMode('mindmap'),
       'toggle-comment-panel': () => get().toggleCommentPanel(),
       'toggle-version-panel': () => get().toggleVersionPanel(),
+      'toggle-diagnostics': () => get().toggleDiagnostics(),
       'save-version': () => get().saveVersion(),
       'create-group': () => {
         const state = get();
@@ -1667,7 +1808,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       },
     }));
   },
-}));
+  });
+});
 
 function screenToSvg(
   screenX: number,

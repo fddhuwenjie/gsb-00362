@@ -36,7 +36,27 @@ export interface FlowLine {
   label: string;
   color: string;
   width: number;
+  /** User-managed bend points that the router must preserve. */
   waypoints?: { x: number; y: number }[];
+  /** Full deterministic orthogonal route (start..end) computed by the router. */
+  routePoints?: { x: number; y: number }[];
+  /** Indices into `waypoints` that currently sit inside an obstacle. */
+  conflictWaypoints?: number[];
+  /** True when the router had to fall back to a deterministic degraded path. */
+  degraded?: boolean;
+  /**
+   * Deterministic digest of the routing *inputs* for this edge (endpoints,
+   * anchors, resolved proxy rects, fixed waypoints, parallel lane). Obstacle
+   * environment is intentionally excluded – spatial relevance is handled by
+   * incremental re-routing, not by this hash.
+   */
+  routeInputHash?: string;
+  /** Monotonic version bumped only when the computed path actually changes. */
+  routeVersion?: number;
+  /** Monotonic version bumped only when the fixed waypoints actually change. */
+  waypointVersion?: number;
+  /** Deterministic digest of the resulting `routePoints` (+ conflict/degraded). */
+  pathHash?: string;
 }
 
 export interface NodeGroup {
@@ -119,7 +139,20 @@ export interface CanvasState {
   showCommandPalette: boolean;
   previewVersionId: string | null;
   compareVersionIds: [string, string] | null;
+  /** Whether the routing diagnostics panel/overlay is visible. */
+  showDiagnostics: boolean;
 }
+
+/** How the most recent routing recompute was triggered. */
+export type RouteTriggerSource =
+  | 'none'
+  | 'add-line'
+  | 'drag'
+  | 'group-collapse'
+  | 'waypoint'
+  | 'auto-layout'
+  | 'full-recalc'
+  | 'explain';
 
 export interface HistoryState {
   past: Diagram[];

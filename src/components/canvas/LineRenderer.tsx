@@ -116,14 +116,17 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
   const waypointSize = 8 / zoom;
   const buttonSize = 14 / zoom;
 
+  const conflictSet = new Set(line.conflictWaypoints ?? []);
+  const strokeColor = isSelected ? '#3b82f6' : line.degraded ? '#f97316' : line.color;
+
   return (
-    <g className="flow-line" data-line-id={line.id}>
+    <g className="flow-line" data-line-id={line.id} data-degraded={line.degraded ? 'true' : 'false'}>
       <defs>
         {line.arrowEnd !== 'none' && (
-          <ArrowMarker id={markerEndId} type={line.arrowEnd} color={line.color} />
+          <ArrowMarker id={markerEndId} type={line.arrowEnd} color={strokeColor} />
         )}
         {line.arrowStart !== 'none' && (
-          <ArrowMarker id={markerStartId} type={line.arrowStart} color={line.color} />
+          <ArrowMarker id={markerStartId} type={line.arrowStart} color={strokeColor} />
         )}
       </defs>
 
@@ -143,8 +146,9 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
       <path
         d={path}
         fill="none"
-        stroke={isSelected ? '#3b82f6' : line.color}
+        stroke={strokeColor}
         strokeWidth={isSelected ? line.width + 1 : line.width}
+        strokeDasharray={line.degraded ? `${6 / zoom},${4 / zoom}` : undefined}
         markerEnd={markerEndId ? `url(#${markerEndId})` : ''}
         markerStart={markerStartId ? `url(#${markerStartId})` : ''}
         className="transition-colors duration-150"
@@ -152,20 +156,22 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
         onDoubleClick={interactive ? handleLineDoubleClick : undefined}
       />
 
-      {interactive && isSelected && line.type === 'polyline' && line.waypoints && line.waypoints.map((wp, index) => (
+      {interactive && isSelected && line.waypoints && line.waypoints.map((wp, index) => (
         <g key={index} transform={`translate(${wp.x}, ${wp.y})`}>
           <rect
             x={-waypointSize}
             y={-waypointSize}
             width={waypointSize * 2}
             height={waypointSize * 2}
-            fill="#ffffff"
-            stroke="#3b82f6"
+            fill={conflictSet.has(index) ? '#fee2e2' : '#ffffff'}
+            stroke={conflictSet.has(index) ? '#ef4444' : '#3b82f6'}
             strokeWidth={2 / zoom}
             rx={2 / zoom}
             style={{ cursor: 'move', pointerEvents: 'auto' }}
             onMouseDown={(e) => handleWaypointMouseDown(index, e)}
-          />
+          >
+            {conflictSet.has(index) && <title>固定折点位于障碍区内（冲突）</title>}
+          </rect>
           <rect
             x={buttonSize / 2}
             y={-buttonSize}
