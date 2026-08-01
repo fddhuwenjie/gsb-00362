@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChevronDown, ChevronRight, X } from 'lucide-react';
 import { NodeGroup } from '@/types';
+import { COLLAPSED_GROUP_HEIGHT } from '@/utils/routing';
 import { useFlowStore } from '@/store/useFlowStore';
 
 interface GroupRendererProps {
@@ -47,6 +48,7 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
   };
 
   const headerHeight = 28 / zoom;
+  const collapsedHeight = COLLAPSED_GROUP_HEIGHT;
   const fontSize = 12 / zoom;
   const iconSize = 14 / zoom;
 
@@ -61,7 +63,7 @@ export const GroupRenderer: React.FC<GroupRendererProps> = ({ group, isSelected,
           x={group.x}
           y={group.y}
           width={group.width}
-          height={headerHeight + 10 / zoom}
+          height={collapsedHeight}
           rx={6 / zoom}
           fill={`${group.color}20`}
           stroke={group.color}

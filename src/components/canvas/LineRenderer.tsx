@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { FlowLine, FlowNode } from '@/types';
-import { getLinePath, getAnchorPoint } from '@/utils/geometry';
+import { getLinePath } from '@/utils/geometry';
 import { useFlowStore } from '@/store/useFlowStore';
 
 interface LineRendererProps {
@@ -86,18 +86,7 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
       const ctm = (e.target as SVGPathElement).ownerSVGElement?.getScreenCTM();
       if (ctm) {
         const point = svgPoint.matrixTransform(ctm.inverse());
-        const fromNode = nodes.find(n => n.id === line.fromNodeId);
-        const toNode = nodes.find(n => n.id === line.toNodeId);
-        if (fromNode && toNode) {
-          const start = getAnchorPoint(fromNode, line.fromAnchor);
-          const end = getAnchorPoint(toNode, line.toAnchor);
-          const dx = end.x - start.x;
-          const dy = end.y - start.y;
-          const dist = Math.hypot(dx, dy);
-          const t = ((point.x - start.x) * dx / (dist * dist)) + ((point.y - start.y) * dy / (dist * dist));
-          const clampedT = Math.max(0.1, Math.min(0.9, t));
-          addWaypoint(line.id, { x: point.x, y: point.y });
-        }
+        addWaypoint(line.id, { x: point.x, y: point.y });
       }
     }
   };
@@ -185,6 +174,44 @@ export const LineRenderer: React.FC<LineRendererProps> = ({ line, nodes, isSelec
           />
         </g>
       ))}
+
+      {/* 固定折点冲突标记：折点进入障碍区时红色告警 */}
+      {line.conflicts && line.conflicts.map((conflict, index) => (
+        <g
+          key={`conflict-${index}`}
+          transform={`translate(${conflict.x}, ${conflict.y})`}
+          style={{ pointerEvents: 'none' }}
+        >
+          <circle
+            r={8 / zoom}
+            fill="#ef4444"
+            stroke="#ffffff"
+            strokeWidth={1.5 / zoom}
+          />
+          <text
+            y={4 / zoom}
+            textAnchor="middle"
+            fontSize={11 / zoom}
+            fontWeight={700}
+            fill="#ffffff"
+          >
+            !
+          </text>
+        </g>
+      ))}
+
+      {line.routeFallback && (
+        <g style={{ pointerEvents: 'none' }}>
+          <path
+            d={path}
+            fill="none"
+            stroke="#f59e0b"
+            strokeWidth={1 / zoom}
+            strokeDasharray={`${4 / zoom},${4 / zoom}`}
+            opacity={0.8}
+          />
+        </g>
+      )}
 
       {line.label && (
         <g className="line-label">

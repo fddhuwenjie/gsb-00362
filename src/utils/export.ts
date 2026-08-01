@@ -1,6 +1,96 @@
-import { Diagram } from '@/types';
+import { Diagram, FlowLine, RouteDiagnostics } from '@/types';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
+
+function compareById(a: { id: string }, b: { id: string }): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * 递归规范化：对象键按字典序排列；
+ * 元素全部带字符串 id 的数组按 id 排序（节点/连线/分组/评论/版本等）。
+ * 相同输入必然产生字节级一致的输出。
+ */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    const items = value.map(canonicalize);
+    const sortable =
+      items.length > 0 &&
+      items.every(
+        it => it !== null && typeof it === 'object' && typeof (it as { id?: unknown }).id === 'string'
+      );
+    if (sortable) {
+      items.sort((a, b) => compareById(a as { id: string }, b as { id: string }));
+    }
+    return items;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v === undefined) continue;
+      out[key] = canonicalize(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** 确定性序列化：相同图表对象导出字节级一致的 JSON */
+export function serializeDiagram(diagram: Diagram): string {
+  return JSON.stringify(canonicalize(diagram), null, 2);
+}
+
+/** 诊断数据确定性序列化（与 diagram 导出相互独立） */
+export function serializeDiagnostics(data: Record<string, RouteDiagnostics>): string {
+  return JSON.stringify(canonicalize(data), null, 2);
+}
+
+/** 诊断数据回放：反序列化并按 lineId 索引 */
+export function deserializeDiagnostics(json: string): Record<string, RouteDiagnostics> {
+  const parsed = JSON.parse(json);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid diagnostics JSON');
+  }
+  return parsed as Record<string, RouteDiagnostics>;
+}
+
+function normalizeLine(line: Partial<FlowLine> & { id: string }): FlowLine {
+  return {
+    fromNodeId: '',
+    fromAnchor: 'right',
+    toNodeId: '',
+    toAnchor: 'left',
+    type: 'polyline',
+    arrowStart: 'none',
+    arrowEnd: 'solid',
+    label: '',
+    color: '#1e40af',
+    width: 2,
+    ...line,
+    waypoints: line.waypoints?.map(wp => ({ x: wp.x, y: wp.y, fixed: wp.fixed !== false })),
+    route: line.route?.map(p => ({ x: p.x, y: p.y })),
+    conflicts: line.conflicts?.map(c => ({ index: c.index, x: c.x, y: c.y, reason: c.reason })),
+    routeFallback: line.routeFallback ?? undefined,
+  };
+}
+
+/** 导入时规范化：补齐缺省字段、保留路径/端口/固定折点/冲突状态 */
+export function normalizeDiagram(raw: Diagram): Diagram {
+  const diagram: Diagram = {
+    id: raw.id ?? Math.random().toString(36).substr(2, 9),
+    title: raw.title ?? '未命名图表',
+    mode: raw.mode ?? 'flowchart',
+    nodes: (raw.nodes ?? []).map(n => ({ ...n })),
+    lines: (raw.lines ?? []).map(normalizeLine),
+    groups: (raw.groups ?? []).map(g => ({ ...g })),
+    comments: (raw.comments ?? []).map(c => ({ ...c })),
+    versions: (raw.versions ?? []).map(v => ({ ...v })),
+    createdAt: raw.createdAt ?? Date.now(),
+    updatedAt: raw.updatedAt ?? Date.now(),
+  };
+  return diagram;
+}
 
 export async function exportToPNG(containerId: string, filename: string = 'diagram.png'): Promise<void> {
   const container = document.getElementById(containerId);
@@ -47,7 +137,7 @@ export function exportToSVG(containerId: string, filename: string = 'diagram.svg
 }
 
 export function exportToJSON(diagram: Diagram, filename: string = 'diagram.json'): void {
-  const jsonString = JSON.stringify(diagram, null, 2);
+  const jsonString = serializeDiagram(diagram);
   const blob = new Blob([jsonString], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   
@@ -65,7 +155,7 @@ export function importFromJSON(file: File): Promise<Diagram> {
     reader.onload = (e) => {
       try {
         const content = e.target?.result as string;
-        const diagram = JSON.parse(content) as Diagram;
+        const diagram = normalizeDiagram(JSON.parse(content) as Diagram);
         resolve(diagram);
       } catch (error) {
         reject(new Error('Invalid JSON file'));
