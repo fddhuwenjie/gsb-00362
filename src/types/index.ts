@@ -24,6 +24,22 @@ export interface FlowNode {
   isCollapsed?: boolean;
 }
 
+export interface RoutePoint {
+  x: number;
+  y: number;
+}
+
+export interface LineWaypoint extends RoutePoint {
+  fixed?: boolean;
+}
+
+export interface WaypointConflict {
+  index: number;
+  x: number;
+  y: number;
+  reason: 'inside-obstacle';
+}
+
 export interface FlowLine {
   id: string;
   fromNodeId: string;
@@ -36,7 +52,132 @@ export interface FlowLine {
   label: string;
   color: string;
   width: number;
-  waypoints?: { x: number; y: number }[];
+  /** 用户手动添加的固定折点（重路由时必须保留） */
+  waypoints?: LineWaypoint[];
+  /** 计算得到的完整正交路径（含端点），确定性路由结果 */
+  route?: RoutePoint[];
+  /** 固定折点进入障碍区时产生的冲突标记 */
+  conflicts?: WaypointConflict[];
+  /** 无可行路线时为 true，route 为确定性降级结果 */
+  routeFallback?: boolean;
+  /** 路由输入摘要：端点/方向/代理/固定折点/障碍集合的确定性哈希 */
+  routeInputHash?: string;
+  /** 自动路径版本：仅当路由输入实际变化时递增 */
+  routeVersion?: number;
+  /** 固定折点版本：每次折点编辑递增 */
+  waypointVersion?: number;
+}
+
+/** 多人编辑操作：携带逻辑序号与去重标识，按稳定规则合并 */
+export type EditOpType =
+  | 'moveNode'
+  | 'setGroupCollapsed'
+  | 'addWaypoint'
+  | 'removeWaypoint'
+  | 'updateWaypoint';
+
+export interface EditOp {
+  /** 去重标识：相同 opId 的操作只应用一次 */
+  opId: string;
+  /** 逻辑序号：同一目标上序号大者获胜（LWW） */
+  seq: number;
+  type: EditOpType;
+  nodeId?: string;
+  x?: number;
+  y?: number;
+  groupId?: string;
+  collapsed?: boolean;
+  lineId?: string;
+  waypointIndex?: number;
+  position?: { x: number; y: number };
+}
+
+/** 异步寻路票据：应用结果时校验，过期票据不得覆盖较新编辑 */
+export interface RouteRequestTicket {
+  lineId: string;
+  routeVersion: number;
+  waypointVersion: number;
+  routeInputHash: string;
+}
+
+/** 路由诊断：障碍类型 */
+export type ObstacleKind = 'node' | 'group' | 'label';
+
+export interface RouteObstacleInfo {
+  id: string;
+  kind: ObstacleKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** 寻路过程中实际评估过的候选路线 */
+export interface RouteCandidate {
+  segmentIndex: number;
+  points: RoutePoint[];
+  length: number;
+  bends: number;
+  score: number;
+  chosen: boolean;
+}
+
+export type RouteFallbackReason = 'no-route' | 'port-blocked' | null;
+
+export type RouteTriggerKind =
+  | 'add-line'
+  | 'update-line'
+  | 'drag-node'
+  | 'drag-selection'
+  | 'drag-group'
+  | 'update-node'
+  | 'waypoint'
+  | 'group-collapse'
+  | 'group-change'
+  | 'apply-ops'
+  | 'load'
+  | 'manual-recalc'
+  | 'auto-layout'
+  | 'explain';
+
+export interface RouteTrigger {
+  kind: RouteTriggerKind;
+  detail?: string;
+  seq?: number;
+}
+
+/**
+ * 路由诊断数据：全部来自实际寻路过程（端口解析、障碍构建、A* 候选评估、
+ * 降级标记），不在 UI 中重新推导。存储于 diagram 之外，不影响导出字节。
+ */
+export interface RouteDiagnostics {
+  lineId: string;
+  from: { point: RoutePoint; dir: AnchorPosition; proxyGroupId?: string };
+  to: { point: RoutePoint; dir: AnchorPosition; proxyGroupId?: string };
+  hidden: boolean;
+  obstacles: RouteObstacleInfo[];
+  fixedWaypoints: LineWaypoint[];
+  conflicts: WaypointConflict[];
+  candidates: RouteCandidate[];
+  fallback: boolean;
+  fallbackReason: RouteFallbackReason;
+  inputHash: string;
+  routeVersion: number;
+  trigger?: RouteTrigger;
+}
+
+/** 两版本间路径段的差异：公共前缀/后缀之外的真正变化段 */
+export interface RouteSegmentDiff {
+  prefixLength: number;
+  suffixLength: number;
+  oldChanged: RoutePoint[];
+  newChanged: RoutePoint[];
+  changed: boolean;
+}
+
+export interface ConflictDiff {
+  added: WaypointConflict[];
+  removed: WaypointConflict[];
 }
 
 export interface NodeGroup {

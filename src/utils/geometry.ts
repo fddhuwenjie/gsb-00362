@@ -1,4 +1,29 @@
-import { FlowNode, AnchorPosition, FlowLine, LineType } from '@/types';
+import { FlowNode, AnchorPosition, FlowLine, LineType, RoutePoint } from '@/types';
+
+/** 按路径长度中点计算标签位置（确定性） */
+export function getRouteLabelPosition(route: RoutePoint[]): RoutePoint {
+  if (route.length === 0) return { x: 0, y: 0 };
+  if (route.length === 1) return route[0];
+
+  let total = 0;
+  for (let i = 0; i + 1 < route.length; i++) {
+    total += Math.abs(route[i + 1].x - route[i].x) + Math.abs(route[i + 1].y - route[i].y);
+  }
+  const half = total / 2;
+  let acc = 0;
+  for (let i = 0; i + 1 < route.length; i++) {
+    const segLen = Math.abs(route[i + 1].x - route[i].x) + Math.abs(route[i + 1].y - route[i].y);
+    if (acc + segLen >= half && segLen > 0) {
+      const t = (half - acc) / segLen;
+      return {
+        x: route[i].x + (route[i + 1].x - route[i].x) * t,
+        y: route[i].y + (route[i + 1].y - route[i].y) * t,
+      };
+    }
+    acc += segLen;
+  }
+  return route[Math.floor(route.length / 2)];
+}
 
 export function getAnchorPoint(node: FlowNode, anchor: AnchorPosition): { x: number; y: number } {
   const centerX = node.x + node.width / 2;
@@ -54,6 +79,14 @@ export function getLinePath(
 
   let path = '';
   let labelPosition = { x: midX, y: midY };
+
+  // 优先使用存储的确定性路由（含代理端口端点）
+  if (line.type === 'polyline' && line.route && line.route.length >= 2) {
+    path = `M ${line.route[0].x} ${line.route[0].y}` +
+      line.route.slice(1).map(p => ` L ${p.x} ${p.y}`).join('');
+    labelPosition = getRouteLabelPosition(line.route);
+    return { path, labelPosition };
+  }
 
   if (line.waypoints && line.waypoints.length > 0 && line.type === 'polyline') {
     const allPoints = [start, ...line.waypoints, end];

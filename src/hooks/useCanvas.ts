@@ -33,7 +33,6 @@ export function useCanvas() {
     setZoom,
     setEditingNode,
     setRightClick,
-    recalculateAllLinePaths,
   } = useFlowStore();
 
   const svgRef = useRef<SVGSVGElement>(null);
@@ -249,13 +248,9 @@ export function useCanvas() {
         setSelectionBox(null);
       }
 
-      if (dragType === 'node' || dragType === 'selection' || dragType === 'group') {
-        recalculateAllLinePaths();
-      }
-
       endDrag();
     },
-    [dragType, tempLine, getSvgPoint, findNodeAtPoint, addLine, setSelectionBox, recalculateAllLinePaths, endDrag]
+    [dragType, tempLine, getSvgPoint, findNodeAtPoint, addLine, setSelectionBox, endDrag]
   );
 
   const handleWheel = useCallback(

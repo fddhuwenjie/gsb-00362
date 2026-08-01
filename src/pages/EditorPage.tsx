@@ -5,11 +5,12 @@ import { PropertyPanel } from '@/components/toolbar/PropertyPanel';
 import { Canvas } from '@/components/canvas/Canvas';
 import { VersionPanel } from '@/components/panels/VersionPanel';
 import { CommentPanel } from '@/components/panels/CommentPanel';
+import { DiagnosticsPanel } from '@/components/panels/DiagnosticsPanel';
 import { CommandPalette } from '@/components/CommandPalette';
 import { useFlowStore } from '@/store/useFlowStore';
 
 export const EditorPage: React.FC = () => {
-  const { canvas } = useFlowStore();
+  const { canvas, diagnosticsEnabled } = useFlowStore();
 
   return (
     <div className="h-screen flex flex-col bg-gray-100 overflow-hidden">
@@ -33,7 +34,10 @@ export const EditorPage: React.FC = () => {
               <CommentPanel />
             </div>
           )}
-          {!canvas.showVersionPanel && !canvas.showCommentPanel && (
+          {!canvas.showVersionPanel && !canvas.showCommentPanel && diagnosticsEnabled && (
+            <DiagnosticsPanel />
+          )}
+          {!canvas.showVersionPanel && !canvas.showCommentPanel && !diagnosticsEnabled && (
             <PropertyPanel />
           )}
         </div>

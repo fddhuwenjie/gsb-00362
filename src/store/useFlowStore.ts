@@ -17,16 +17,211 @@ import {
   CommentReply,
   VersionSnapshot,
   DiffResult,
+  EditOp,
+  LineWaypoint,
+  RouteDiagnostics,
+  RoutePoint,
+  RouteRequestTicket,
+  RouteTrigger,
+  WaypointConflict,
 } from '@/types';
 import { addMindMapNode, mindMapLayout } from '@/utils/autoLayout';
 import { generateTemplate } from '@/utils/templates';
 import { generateVersionDescription, compareVersions } from '@/utils/diffUtils';
-import { findOptimalPath } from '@/utils/pathfinding';
+import { normalizeDiagram, serializeDiagram } from '@/utils/export';
+import {
+  buildRoutingContext,
+  computeAffectedLineIds,
+  computeLineRoute,
+  computeRouteInputHash,
+  findNearestSegmentIndex,
+  getCollapsedGroupBox,
+  Rect,
+} from '@/utils/routing';
+
+/** 固定折点操作日志条目（多人合并时按 seq 重放折叠） */
+export interface WaypointLogEntry {
+  opId: string;
+  seq: number;
+  kind: 'addWaypoint' | 'removeWaypoint' | 'updateWaypoint';
+  index?: number;
+  position?: { x: number; y: number };
+}
+
+/** 按 (seq, opId) 排序重放折点操作日志，得到确定性的折点数组 */
+function foldWaypointOps(log: WaypointLogEntry[]): LineWaypoint[] {
+  const sorted = [...log].sort(
+    (a, b) => a.seq - b.seq || (a.opId < b.opId ? -1 : a.opId > b.opId ? 1 : 0)
+  );
+  const waypoints: LineWaypoint[] = [];
+  for (const op of sorted) {
+    if (op.kind === 'addWaypoint' && op.position) {
+      const idx =
+        op.index !== undefined ? Math.max(0, Math.min(op.index, waypoints.length)) : waypoints.length;
+      waypoints.splice(idx, 0, { x: op.position.x, y: op.position.y, fixed: true });
+    } else if (op.kind === 'removeWaypoint' && op.index !== undefined) {
+      if (op.index >= 0 && op.index < waypoints.length) waypoints.splice(op.index, 1);
+    } else if (op.kind === 'updateWaypoint' && op.index !== undefined && op.position) {
+      if (op.index >= 0 && op.index < waypoints.length) {
+        waypoints[op.index] = { x: op.position.x, y: op.position.y, fixed: true };
+      }
+    }
+  }
+  return waypoints;
+}
+
+/**
+ * 为指定连线计算确定性路由并返回新的连线数组与诊断补丁。
+ * 版本语义：
+ * - onlyIds 之外的连线完全不触碰（无关边无版本变化）；
+ * - onlyIds 内的连线总是重算（障碍环境可能已变），但只有路径点序列
+ *   实际变化时才递增 routeVersion；路由输入摘要随行级输入同步更新。
+ * 诊断数据来自实际寻路过程（computeLineRoute），随重算一并产出。
+ */
+function withComputedRoutes(
+  lines: FlowLine[],
+  nodes: FlowNode[],
+  groups: NodeGroup[],
+  onlyIds?: Set<string>,
+  trigger?: RouteTrigger
+): { lines: FlowLine[]; diagnostics: Record<string, RouteDiagnostics> } {
+  const ctx = buildRoutingContext(nodes, groups, lines);
+  const diagnostics: Record<string, RouteDiagnostics> = {};
+  const result = lines.map(line => {
+    if (line.type !== 'polyline') return line;
+    if (onlyIds && !onlyIds.has(line.id)) return line;
+
+    const inputHash = computeRouteInputHash(line, ctx);
+    const hashChanged = line.routeInputHash !== inputHash;
+    // 摘要未变且不在强制重算集合内：保留既有路径与版本
+    if (!hashChanged && line.route && line.route.length > 0 && !onlyIds) {
+      return line;
+    }
+
+    const computed = computeLineRoute(line, ctx);
+    const routeUnchanged =
+      line.route !== undefined &&
+      JSON.stringify(computed.route) === JSON.stringify(line.route);
+
+    if (routeUnchanged) {
+      // 路径未变：不递增版本，但同步摘要、冲突与诊断（障碍可能变化）
+      const conflictsSame =
+        JSON.stringify(computed.conflicts) === JSON.stringify(line.conflicts ?? []);
+      const fallbackSame = (line.routeFallback ?? false) === computed.routeFallback;
+      diagnostics[line.id] = {
+        ...computed.diagnostics,
+        routeVersion: line.routeVersion ?? 0,
+        ...(trigger ? { trigger } : {}),
+      };
+      if (!hashChanged && conflictsSame && fallbackSame) return line;
+      return {
+        ...line,
+        conflicts: computed.conflicts,
+        routeFallback: computed.routeFallback || undefined,
+        routeInputHash: inputHash,
+      };
+    }
+
+    const routeVersion = (line.routeVersion ?? 0) + 1;
+    diagnostics[line.id] = {
+      ...computed.diagnostics,
+      routeVersion,
+      ...(trigger ? { trigger } : {}),
+    };
+    return {
+      ...line,
+      route: computed.route,
+      conflicts: computed.conflicts,
+      routeFallback: computed.routeFallback || undefined,
+      routeInputHash: inputHash,
+      routeVersion,
+    };
+  });
+  return { lines: result, diagnostics };
+}
+
+function mergeDiagnostics(
+  current: Record<string, RouteDiagnostics>,
+  patch: Record<string, RouteDiagnostics>
+): Record<string, RouteDiagnostics> {
+  if (Object.keys(patch).length === 0) return current;
+  const next = { ...current };
+  for (const [id, diag] of Object.entries(patch)) {
+    // 未携带新触发源时保留原有触发源
+    const prevTrigger = current[id]?.trigger;
+    next[id] = diag.trigger
+      ? diag
+      : prevTrigger
+        ? { ...diag, trigger: prevTrigger }
+        : diag;
+  }
+  return next;
+}
+
+/** 收集分组（含嵌套子分组）的全部成员节点 id */
+function collectSubtreeNodeIds(groupId: string, groups: NodeGroup[]): Set<string> {
+  const result = new Set<string>();
+  const queue = [groupId];
+  const byId = new Map(groups.map(g => [g.id, g]));
+  while (queue.length > 0) {
+    const gid = queue.shift()!;
+    const g = byId.get(gid);
+    if (!g) continue;
+    g.nodeIds.forEach(id => result.add(id));
+    groups.forEach(other => {
+      if (other.parentGroupId === gid) queue.push(other.id);
+    });
+  }
+  return result;
+}
+
+function deepCopyDiagram(diagram: Diagram): Diagram {
+  return JSON.parse(JSON.stringify(diagram));
+}
+
+/** 节点移动后分组框自适应（与拖动行为一致） */
+function refitGroupBoxes(groups: NodeGroup[], nodes: FlowNode[]): NodeGroup[] {
+  const nodeById = new Map(nodes.map(n => [n.id, n]));
+  return groups.map(group => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    group.nodeIds.forEach(id => {
+      const n = nodeById.get(id);
+      if (n) {
+        minX = Math.min(minX, n.x);
+        minY = Math.min(minY, n.y);
+        maxX = Math.max(maxX, n.x + n.width);
+        maxY = Math.max(maxY, n.y + n.height);
+      }
+    });
+    if (minX === Infinity) return group;
+    const padding = 20;
+    const box = {
+      x: minX - padding,
+      y: minY - padding,
+      width: maxX - minX + padding * 2,
+      height: maxY - minY + padding * 2,
+    };
+    if (box.x === group.x && box.y === group.y && box.width === group.width && box.height === group.height) {
+      return group;
+    }
+    return { ...group, ...box };
+  });
+}
 
 interface FlowState {
   diagram: Diagram;
   canvas: CanvasState;
   history: HistoryState;
+  /** 最近一次保存历史时的图表快照（用于撤销/重做语义） */
+  lastCommitted: Diagram;
+  /** 多人合并状态：逻辑序号、已应用操作、实体级 LWW 序号、折点操作日志 */
+  editSeq: number;
+  appliedOpIds: Set<string>;
+  entitySeqs: Map<string, number>;
+  waypointOpLogs: Map<string, WaypointLogEntry[]>;
+  /** 路由诊断（存于 diagram 之外，不影响导出字节与撤销历史） */
+  lineDiagnostics: Record<string, RouteDiagnostics>;
+  diagnosticsEnabled: boolean;
   isDragging: boolean;
   dragType: 'node' | 'canvas' | 'selection' | 'line' | 'anchor' | 'group' | 'waypoint' | null;
   dragStartX: number;
@@ -139,6 +334,21 @@ interface FlowState {
   recalculateLinePath: (lineId: string) => void;
   recalculateAllLinePaths: () => void;
 
+  /** 多人合并：应用一组携带逻辑序号的操作（去重 + 实体级 LWW + 折点日志重放） */
+  applyEditOps: (ops: EditOp[]) => void;
+  /** 异步寻路：为连线创建票据（捕获当前行级版本与输入摘要） */
+  beginRouteRequest: (lineId: string) => RouteRequestTicket | null;
+  /** 异步寻路：应用结果；若行已有较新编辑则拒绝并返回 false */
+  applyRouteResult: (
+    ticket: RouteRequestTicket,
+    result: { route: RoutePoint[]; conflicts: WaypointConflict[]; routeFallback?: boolean }
+  ) => boolean;
+
+  /** 诊断开关：只影响视图，不触碰 diagram / 历史 / 导出字节 */
+  toggleDiagnostics: () => void;
+  /** 用同一寻路引擎为指定连线重新产出诊断（解释既有路径） */
+  explainLine: (lineId: string) => void;
+
   toggleVersionPanel: () => void;
   setShowCommandPalette: (show: boolean) => void;
   executeCommand: (commandId: string) => void;
@@ -157,8 +367,17 @@ const createInitialDiagram = (): Diagram => ({
   updatedAt: Date.now(),
 });
 
+const initialDiagram = createInitialDiagram();
+
 export const useFlowStore = create<FlowState>((set, get) => ({
-  diagram: createInitialDiagram(),
+  diagram: initialDiagram,
+  lastCommitted: deepCopyDiagram(initialDiagram),
+  editSeq: 0,
+  appliedOpIds: new Set<string>(),
+  entitySeqs: new Map<string, number>(),
+  waypointOpLogs: new Map<string, WaypointLogEntry[]>(),
+  lineDiagnostics: {},
+  diagnosticsEnabled: false,
   canvas: {
     zoom: 1,
     panX: 0,
@@ -244,7 +463,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   },
 
   exportJSON: () => {
-    const data = JSON.stringify(get().diagram, null, 2);
+    const data = serializeDiagram(get().diagram);
     const blob = new Blob([data], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -264,7 +483,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         const reader = new FileReader();
         reader.onload = (event) => {
           try {
-            const data = JSON.parse(event.target?.result as string);
+            const data = normalizeDiagram(JSON.parse(event.target?.result as string));
             get().loadDiagram(data);
           } catch (err) {
             console.error('Import failed:', err);
@@ -415,14 +634,57 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   updateNode: (id, updates) => {
     const state = get();
+    const oldNode = state.diagram.nodes.find(n => n.id === id);
+    const updatedNodes = state.diagram.nodes.map((n) =>
+      n.id === id ? { ...n, ...updates } : n
+    );
+
+    let updatedLines = state.diagram.lines;
+    let diagPatch: Record<string, RouteDiagnostics> = {};
+    const geometryChanged =
+      oldNode &&
+      (updates.x !== undefined || updates.y !== undefined ||
+        updates.width !== undefined || updates.height !== undefined) &&
+      (updates.x !== oldNode.x || updates.y !== oldNode.y ||
+        updates.width !== oldNode.width || updates.height !== oldNode.height);
+
+    if (geometryChanged && oldNode) {
+      const newNode = updatedNodes.find(n => n.id === id)!;
+      const changedRects: Rect[] = [
+        { x: oldNode.x, y: oldNode.y, width: oldNode.width, height: oldNode.height },
+        { x: newNode.x, y: newNode.y, width: newNode.width, height: newNode.height },
+      ];
+      const affected = computeAffectedLineIds(
+        state.diagram.lines,
+        changedRects,
+        new Set([id])
+      );
+      if (affected.length > 0) {
+        const r = withComputedRoutes(
+          state.diagram.lines,
+          updatedNodes,
+          state.diagram.groups,
+          new Set(affected),
+          { kind: 'update-node', detail: id }
+        );
+        updatedLines = r.lines;
+        diagPatch = r.diagnostics;
+      }
+      // 本地几何编辑记录实体级序号，抵御较旧序号的远端操作
+      const nextSeq = state.editSeq + 1;
+      const entitySeqs = new Map(state.entitySeqs);
+      entitySeqs.set(`node:${id}`, nextSeq);
+      set({ editSeq: nextSeq, entitySeqs });
+    }
+
     set({
       diagram: {
         ...state.diagram,
-        nodes: state.diagram.nodes.map((n) =>
-          n.id === id ? { ...n, ...updates } : n
-        ),
+        nodes: updatedNodes,
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, diagPatch),
     });
   },
 
@@ -501,14 +763,25 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       label: LINE_DEFAULTS.label,
       color: LINE_DEFAULTS.color,
       width: LINE_DEFAULTS.width,
+      waypointVersion: 0,
     };
+
+    const addReroute = withComputedRoutes(
+      [...state.diagram.lines, newLine],
+      state.diagram.nodes,
+      state.diagram.groups,
+      new Set([newLine.id]),
+      { kind: 'add-line', detail: newLine.id }
+    );
+    const allLines = addReroute.lines;
 
     set({
       diagram: {
         ...state.diagram,
-        lines: [...state.diagram.lines, newLine],
+        lines: allLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, addReroute.diagnostics),
       canvas: {
         ...state.canvas,
         selectedLineIds: [newLine.id],
@@ -520,14 +793,30 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   updateLine: (id, updates) => {
     const state = get();
+    const mapped = state.diagram.lines.map((l) =>
+      l.id === id ? { ...l, ...updates } : l
+    );
+    // 锚点/端点/类型变化时重算该线路由
+    const needsReroute =
+      updates.fromAnchor !== undefined ||
+      updates.toAnchor !== undefined ||
+      updates.fromNodeId !== undefined ||
+      updates.toNodeId !== undefined ||
+      updates.type !== undefined;
+    const rerouted = needsReroute
+      ? withComputedRoutes(mapped, state.diagram.nodes, state.diagram.groups, new Set([id]), {
+          kind: 'update-line',
+          detail: id,
+        })
+      : null;
+    const updatedLines = rerouted ? rerouted.lines : mapped;
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map((l) =>
-          l.id === id ? { ...l, ...updates } : l
-        ),
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, rerouted?.diagnostics ?? {}),
     });
   },
 
@@ -753,12 +1042,46 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         });
       }
 
+      // 增量重路由：仅重算与移动节点关联或路径穿过变化区域的连线
+      const movedNodeIds = new Set(state.nodeStartPositions.keys());
+      const changedRects: Rect[] = [];
+      state.nodeStartPositions.forEach((startPos, nodeId) => {
+        const node = updatedNodes.find(n => n.id === nodeId);
+        if (!node) return;
+        changedRects.push({ x: startPos.x, y: startPos.y, width: node.width, height: node.height });
+        changedRects.push({ x: node.x, y: node.y, width: node.width, height: node.height });
+      });
+      if (state.dragType === 'group') {
+        state.groupStartPositions.forEach((startPos, groupId) => {
+          const group = updatedGroups.find(g => g.id === groupId);
+          if (!group) return;
+          changedRects.push({ x: startPos.x, y: startPos.y, width: group.width, height: group.height });
+          changedRects.push({ x: group.x, y: group.y, width: group.width, height: group.height });
+        });
+      }
+
+      const affectedIds = computeAffectedLineIds(state.diagram.lines, changedRects, movedNodeIds);
+      const dragTriggerKind =
+        state.dragType === 'group'
+          ? ('drag-group' as const)
+          : state.dragType === 'selection'
+            ? ('drag-selection' as const)
+            : ('drag-node' as const);
+      const dragReroute = affectedIds.length > 0
+        ? withComputedRoutes(state.diagram.lines, updatedNodes, updatedGroups, new Set(affectedIds), {
+            kind: dragTriggerKind,
+          })
+        : null;
+      const updatedLines = dragReroute ? dragReroute.lines : state.diagram.lines;
+
       set({
         diagram: {
           ...state.diagram,
           nodes: updatedNodes,
           groups: updatedGroups,
+          lines: updatedLines,
         },
+        lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, dragReroute?.diagnostics ?? {}),
       });
     } else if (state.dragType === 'line' && state.tempLine) {
       const svgPoint = screenToSvg(x, y, state.canvas);
@@ -781,9 +1104,28 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       state.isDragging &&
       (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group' || state.dragType === 'waypoint')
     ) {
+      // 拖动过程中已做增量重路由，这里只保存历史
       get().saveHistory();
-      if (state.dragType === 'node' || state.dragType === 'selection' || state.dragType === 'group') {
-        get().recalculateAllLinePaths();
+
+      // 记录实体级序号（本地编辑优先于较旧序号的远端操作）
+      let nextSeq = state.editSeq;
+      const entitySeqs = new Map(state.entitySeqs);
+      if (state.dragType === 'node' || state.dragType === 'selection') {
+        nextSeq += 1;
+        state.nodeStartPositions.forEach((_pos, nodeId) => {
+          entitySeqs.set(`node:${nodeId}`, nextSeq);
+        });
+      } else if (state.dragType === 'group') {
+        nextSeq += 1;
+        state.groupStartPositions.forEach((_pos, groupId) => {
+          entitySeqs.set(`group:${groupId}`, nextSeq);
+        });
+        state.nodeStartPositions.forEach((_pos, nodeId) => {
+          entitySeqs.set(`node:${nodeId}`, nextSeq);
+        });
+      }
+      if (nextSeq !== state.editSeq) {
+        set({ editSeq: nextSeq, entitySeqs });
       }
     }
     set({
@@ -840,12 +1182,12 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   saveHistory: () => {
     const state = get();
-    const diagramCopy = JSON.parse(JSON.stringify(state.diagram));
     set({
       history: {
-        past: [...state.history.past, diagramCopy].slice(-50),
+        past: [...state.history.past, deepCopyDiagram(state.lastCommitted)].slice(-50),
         future: [],
       },
+      lastCommitted: deepCopyDiagram(state.diagram),
     });
   },
 
@@ -855,13 +1197,14 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const past = [...state.history.past];
     const previous = past.pop()!;
-    const current = JSON.parse(JSON.stringify(state.diagram));
+    const current = deepCopyDiagram(state.diagram);
 
     set({
       diagram: previous,
+      lastCommitted: deepCopyDiagram(previous),
       history: {
         past,
-        future: [current, ...state.history.future].slice(50),
+        future: [current, ...state.history.future].slice(0, 50),
       },
     });
   },
@@ -872,10 +1215,11 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const future = [...state.history.future];
     const next = future.shift()!;
-    const current = JSON.parse(JSON.stringify(state.diagram));
+    const current = deepCopyDiagram(state.diagram);
 
     set({
       diagram: next,
+      lastCommitted: deepCopyDiagram(next),
       history: {
         past: [...state.history.past, current].slice(-50),
         future,
@@ -886,8 +1230,21 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   loadTemplate: (templateId) => {
     const diagram = generateTemplate(templateId);
     if (diagram) {
+      const loadReroute = withComputedRoutes(diagram.lines, diagram.nodes, diagram.groups, undefined, {
+        kind: 'load',
+      });
+      const routedDiagram = {
+        ...diagram,
+        lines: loadReroute.lines,
+      };
       set({
-        diagram,
+        diagram: routedDiagram,
+        lastCommitted: deepCopyDiagram(routedDiagram),
+        editSeq: 0,
+        appliedOpIds: new Set<string>(),
+        entitySeqs: new Map<string, number>(),
+        waypointOpLogs: new Map<string, WaypointLogEntry[]>(),
+        lineDiagnostics: loadReroute.diagnostics,
         canvas: {
           zoom: 1,
           panX: 0,
@@ -914,8 +1271,30 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   },
 
   loadDiagram: (diagram) => {
+    const normalized = normalizeDiagram(diagram);
+    // 为缺失路由的折线补齐确定性路由；已有路由原样保留（导入一致性）
+    const missingRouteIds = new Set(
+      normalized.lines
+        .filter(l => l.type === 'polyline' && (!l.route || l.route.length === 0))
+        .map(l => l.id)
+    );
+    const loadReroute = missingRouteIds.size > 0
+      ? withComputedRoutes(normalized.lines, normalized.nodes, normalized.groups, missingRouteIds, {
+          kind: 'load',
+        })
+      : null;
+    const routedDiagram = loadReroute
+      ? { ...normalized, lines: loadReroute.lines }
+      : normalized;
+
     set({
-      diagram,
+      diagram: routedDiagram,
+      lastCommitted: deepCopyDiagram(routedDiagram),
+      editSeq: 0,
+      appliedOpIds: new Set<string>(),
+      entitySeqs: new Map<string, number>(),
+      waypointOpLogs: new Map<string, WaypointLogEntry[]>(),
+      lineDiagnostics: loadReroute?.diagnostics ?? {},
       canvas: {
         zoom: 1,
         panX: 0,
@@ -944,13 +1323,17 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const state = get();
     const { applyAutoLayout } = require('@/utils/autoLayout');
     const result = applyAutoLayout(state.diagram.nodes, state.diagram.lines, type);
+    const layoutReroute = withComputedRoutes(result.lines, result.nodes, state.diagram.groups, undefined, {
+      kind: 'auto-layout',
+    });
     set({
       diagram: {
         ...state.diagram,
         nodes: result.nodes,
-        lines: result.lines,
+        lines: layoutReroute.lines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, layoutReroute.diagnostics),
     });
     get().saveHistory();
   },
@@ -1309,13 +1692,30 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       ids.includes(n.id) ? { ...n, groupId: newGroup.id } : n
     );
 
+    // 新分组外框成为障碍：重算成员相关连线及穿越新框区域的连线
+    const updatedGroups = [...state.diagram.groups, newGroup];
+    const affectedIds = computeAffectedLineIds(
+      state.diagram.lines,
+      [{ x: newGroup.x, y: newGroup.y, width: newGroup.width, height: newGroup.height }],
+      new Set(ids)
+    );
+    const createReroute = affectedIds.length > 0
+      ? withComputedRoutes(state.diagram.lines, updatedNodes, updatedGroups, new Set(affectedIds), {
+          kind: 'group-change',
+          detail: newGroup.id,
+        })
+      : null;
+    const updatedLines = createReroute ? createReroute.lines : state.diagram.lines;
+
     set({
       diagram: {
         ...state.diagram,
-        groups: [...state.diagram.groups, newGroup],
+        groups: updatedGroups,
         nodes: updatedNodes,
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, createReroute?.diagnostics ?? {}),
       canvas: {
         ...state.canvas,
         selectedGroupIds: [newGroup.id],
@@ -1348,13 +1748,30 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       group.nodeIds.includes(n.id) ? { ...n, groupId: undefined } : n
     );
 
+    // 分组外框障碍消失：重算成员相关连线及穿越旧框区域的连线
+    const remainingGroups = state.diagram.groups.filter(g => g.id !== id);
+    const affectedIds = computeAffectedLineIds(
+      state.diagram.lines,
+      [{ x: group.x, y: group.y, width: group.width, height: group.height }],
+      new Set(group.nodeIds)
+    );
+    const deleteReroute = affectedIds.length > 0
+      ? withComputedRoutes(state.diagram.lines, updatedNodes, remainingGroups, new Set(affectedIds), {
+          kind: 'group-change',
+          detail: id,
+        })
+      : null;
+    const updatedLines = deleteReroute ? deleteReroute.lines : state.diagram.lines;
+
     set({
       diagram: {
         ...state.diagram,
-        groups: state.diagram.groups.filter(g => g.id !== id),
+        groups: remainingGroups,
         nodes: updatedNodes,
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, deleteReroute?.diagnostics ?? {}),
     });
     get().saveHistory();
   },
@@ -1366,18 +1783,47 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const isCollapsed = !group.isCollapsed;
 
+    const updatedGroups = state.diagram.groups.map(g =>
+      g.id === groupId ? { ...g, isCollapsed } : g
+    );
+    // 展开时删除标记（undefined），与从未折叠的状态字节一致
+    const updatedNodes = state.diagram.nodes.map(n =>
+      group.nodeIds.includes(n.id) ? { ...n, isCollapsed: isCollapsed || undefined } : n
+    );
+
+    // 受影响连线：端点在分组子树内，或路径穿过分组旧框/折叠框区域
+    const memberIds = collectSubtreeNodeIds(groupId, updatedGroups);
+    const collapsedBox = getCollapsedGroupBox({ ...group, isCollapsed });
+    const changedRects: Rect[] = [
+      { x: group.x, y: group.y, width: group.width, height: group.height },
+      collapsedBox,
+    ];
+    const affectedIds = computeAffectedLineIds(state.diagram.lines, changedRects, memberIds);
+    const collapseReroute = affectedIds.length > 0
+      ? withComputedRoutes(state.diagram.lines, updatedNodes, updatedGroups, new Set(affectedIds), {
+          kind: 'group-collapse',
+          detail: groupId,
+        })
+      : null;
+    const updatedLines = collapseReroute ? collapseReroute.lines : state.diagram.lines;
+
+    const nextSeq = state.editSeq + 1;
+    const entitySeqs = new Map(state.entitySeqs);
+    entitySeqs.set(`group:${groupId}`, nextSeq);
+
     set({
       diagram: {
         ...state.diagram,
-        groups: state.diagram.groups.map(g =>
-          g.id === groupId ? { ...g, isCollapsed } : g
-        ),
-        nodes: state.diagram.nodes.map(n =>
-          group.nodeIds.includes(n.id) ? { ...n, isCollapsed } : n
-        ),
+        groups: updatedGroups,
+        nodes: updatedNodes,
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      editSeq: nextSeq,
+      entitySeqs,
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, collapseReroute?.diagnostics ?? {}),
     });
+    get().saveHistory();
   },
 
   addNodesToGroup: (groupId, nodeIds) => {
@@ -1402,25 +1848,40 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     });
 
     const padding = 20;
+    const newBox = {
+      x: minX - padding,
+      y: minY - padding,
+      width: maxX - minX + padding * 2,
+      height: maxY - minY + padding * 2,
+    };
+
+    const updatedGroups = state.diagram.groups.map(g =>
+      g.id === groupId
+        ? { ...g, nodeIds: allNodeIds, ...newBox }
+        : g
+    );
+    const affectedIds = computeAffectedLineIds(
+      state.diagram.lines,
+      [{ x: group.x, y: group.y, width: group.width, height: group.height }, newBox],
+      new Set(allNodeIds)
+    );
+    const addNodesReroute = affectedIds.length > 0
+      ? withComputedRoutes(state.diagram.lines, updatedNodes, updatedGroups, new Set(affectedIds), {
+          kind: 'group-change',
+          detail: groupId,
+        })
+      : null;
+    const updatedLines = addNodesReroute ? addNodesReroute.lines : state.diagram.lines;
 
     set({
       diagram: {
         ...state.diagram,
-        groups: state.diagram.groups.map(g =>
-          g.id === groupId
-            ? {
-                ...g,
-                nodeIds: allNodeIds,
-                x: minX - padding,
-                y: minY - padding,
-                width: maxX - minX + padding * 2,
-                height: maxY - minY + padding * 2,
-              }
-            : g
-        ),
+        groups: updatedGroups,
         nodes: updatedNodes,
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, addNodesReroute?.diagnostics ?? {}),
     });
   },
 
@@ -1451,25 +1912,40 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     });
 
     const padding = 20;
+    const remainingBox = {
+      x: minX - padding,
+      y: minY - padding,
+      width: maxX - minX + padding * 2,
+      height: maxY - minY + padding * 2,
+    };
+
+    const updatedGroups = state.diagram.groups.map(g =>
+      g.id === groupId
+        ? { ...g, nodeIds: remainingNodeIds, ...remainingBox }
+        : g
+    );
+    const affectedIds = computeAffectedLineIds(
+      state.diagram.lines,
+      [{ x: group.x, y: group.y, width: group.width, height: group.height }, remainingBox],
+      new Set(group.nodeIds)
+    );
+    const removeNodesReroute = affectedIds.length > 0
+      ? withComputedRoutes(state.diagram.lines, updatedNodes, updatedGroups, new Set(affectedIds), {
+          kind: 'group-change',
+          detail: groupId,
+        })
+      : null;
+    const updatedLines = removeNodesReroute ? removeNodesReroute.lines : state.diagram.lines;
 
     set({
       diagram: {
         ...state.diagram,
-        groups: state.diagram.groups.map(g =>
-          g.id === groupId
-            ? {
-                ...g,
-                nodeIds: remainingNodeIds,
-                x: minX - padding,
-                y: minY - padding,
-                width: maxX - minX + padding * 2,
-                height: maxY - minY + padding * 2,
-              }
-            : g
-        ),
+        groups: updatedGroups,
         nodes: updatedNodes,
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, removeNodesReroute?.diagnostics ?? {}),
     });
   },
 
@@ -1479,18 +1955,43 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (!line) return;
 
     const waypoints = line.waypoints || [];
+    // 未指定位置时插入到路径最近段之后
+    const insertIndex =
+      index !== undefined
+        ? index
+        : line.route && line.route.length >= 2
+          ? findNearestSegmentIndex(line.route, position)
+          : waypoints.length;
     const newWaypoints = [...waypoints];
-    const insertIndex = index !== undefined ? index : waypoints.length;
-    newWaypoints.splice(insertIndex, 0, position);
+    newWaypoints.splice(insertIndex, 0, { x: position.x, y: position.y, fixed: true });
+
+    // 写入折点操作日志并递增折点版本
+    const nextSeq = state.editSeq + 1;
+    const waypointOpLogs = new Map(state.waypointOpLogs);
+    const log = [...(waypointOpLogs.get(lineId) ?? [])];
+    log.push({ opId: `local:${nextSeq}`, seq: nextSeq, kind: 'addWaypoint', index: insertIndex, position });
+    waypointOpLogs.set(lineId, log);
+
+    const addWpReroute = withComputedRoutes(
+      state.diagram.lines.map(l =>
+        l.id === lineId ? { ...l, waypoints: newWaypoints, waypointVersion: log.length } : l
+      ),
+      state.diagram.nodes,
+      state.diagram.groups,
+      new Set([lineId]),
+      { kind: 'waypoint', detail: `${lineId}:add@${insertIndex}` }
+    );
+    const updatedLines = addWpReroute.lines;
 
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      editSeq: nextSeq,
+      waypointOpLogs,
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, addWpReroute.diagnostics),
     });
   },
 
@@ -1501,14 +2002,32 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
     const newWaypoints = line.waypoints.filter((_, i) => i !== index);
 
+    const nextSeq = state.editSeq + 1;
+    const waypointOpLogs = new Map(state.waypointOpLogs);
+    const log = [...(waypointOpLogs.get(lineId) ?? [])];
+    log.push({ opId: `local:${nextSeq}`, seq: nextSeq, kind: 'removeWaypoint', index });
+    waypointOpLogs.set(lineId, log);
+
+    const removeWpReroute = withComputedRoutes(
+      state.diagram.lines.map(l =>
+        l.id === lineId ? { ...l, waypoints: newWaypoints, waypointVersion: log.length } : l
+      ),
+      state.diagram.nodes,
+      state.diagram.groups,
+      new Set([lineId]),
+      { kind: 'waypoint', detail: `${lineId}:remove@${index}` }
+    );
+    const updatedLines = removeWpReroute.lines;
+
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
+        lines: updatedLines,
         updatedAt: Date.now(),
       },
+      editSeq: nextSeq,
+      waypointOpLogs,
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, removeWpReroute.diagnostics),
     });
   },
 
@@ -1518,15 +2037,34 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (!line || !line.waypoints) return;
 
     const newWaypoints = [...line.waypoints];
-    newWaypoints[index] = position;
+    newWaypoints[index] = { ...newWaypoints[index], x: position.x, y: position.y, fixed: true };
+
+    const nextSeq = state.editSeq + 1;
+    const waypointOpLogs = new Map(state.waypointOpLogs);
+    const log = [...(waypointOpLogs.get(lineId) ?? [])];
+    log.push({ opId: `local:${nextSeq}`, seq: nextSeq, kind: 'updateWaypoint', index, position });
+    waypointOpLogs.set(lineId, log);
+
+    const updateWpReroute = withComputedRoutes(
+      state.diagram.lines.map(l =>
+        l.id === lineId ? { ...l, waypoints: newWaypoints, waypointVersion: log.length } : l
+      ),
+      state.diagram.nodes,
+      state.diagram.groups,
+      new Set([lineId]),
+      { kind: 'waypoint', detail: `${lineId}:update@${index}` }
+    );
+    const updatedLines = updateWpReroute.lines;
 
     set({
       diagram: {
         ...state.diagram,
-        lines: state.diagram.lines.map(l =>
-          l.id === lineId ? { ...l, waypoints: newWaypoints } : l
-        ),
+        lines: updatedLines,
+        updatedAt: Date.now(),
       },
+      editSeq: nextSeq,
+      waypointOpLogs,
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, updateWpReroute.diagnostics),
     });
   },
 
@@ -1535,40 +2073,243 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const line = state.diagram.lines.find(l => l.id === lineId);
     if (!line || line.type !== 'polyline') return;
 
-    const fromNode = state.diagram.nodes.find(n => n.id === line.fromNodeId);
-    const toNode = state.diagram.nodes.find(n => n.id === line.toNodeId);
-    if (!fromNode || !toNode) return;
-
-    const start = {
-      x: fromNode.x + fromNode.width / 2,
-      y: fromNode.y + fromNode.height / 2,
-    };
-    const end = {
-      x: toNode.x + toNode.width / 2,
-      y: toNode.y + toNode.height / 2,
-    };
-
-    const path = findOptimalPath(start, end, state.diagram.nodes, [line.fromNodeId, line.toNodeId]);
-
-    if (path.length > 2) {
-      set({
-        diagram: {
-          ...state.diagram,
-          lines: state.diagram.lines.map(l =>
-            l.id === lineId ? { ...l, waypoints: path.slice(1, -1) } : l
-          ),
-          updatedAt: Date.now(),
-        },
-      });
-    }
+    const recalcReroute = withComputedRoutes(
+      state.diagram.lines,
+      state.diagram.nodes,
+      state.diagram.groups,
+      new Set([lineId]),
+      { kind: 'manual-recalc', detail: lineId }
+    );
+    set({
+      diagram: {
+        ...state.diagram,
+        lines: recalcReroute.lines,
+        updatedAt: Date.now(),
+      },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, recalcReroute.diagnostics),
+    });
   },
 
   recalculateAllLinePaths: () => {
     const state = get();
-    state.diagram.lines.forEach(line => {
-      if (line.type === 'polyline') {
-        get().recalculateLinePath(line.id);
+    const polylineIds = new Set(
+      state.diagram.lines.filter(l => l.type === 'polyline').map(l => l.id)
+    );
+    if (polylineIds.size === 0) return;
+
+    const recalcAllReroute = withComputedRoutes(
+      state.diagram.lines,
+      state.diagram.nodes,
+      state.diagram.groups,
+      polylineIds,
+      { kind: 'manual-recalc' }
+    );
+    set({
+      diagram: {
+        ...state.diagram,
+        lines: recalcAllReroute.lines,
+        updatedAt: Date.now(),
+      },
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, recalcAllReroute.diagnostics),
+    });
+  },
+
+  applyEditOps: (ops) => {
+    const state = get();
+    let nodes = state.diagram.nodes;
+    let groups = state.diagram.groups;
+    let lines = state.diagram.lines;
+
+    const appliedOpIds = new Set(state.appliedOpIds);
+    const entitySeqs = new Map(state.entitySeqs);
+    const waypointOpLogs = new Map(state.waypointOpLogs);
+    let changed = false;
+    let maxSeq = state.editSeq;
+    const changedRects: Rect[] = [];
+    const movedNodeIds = new Set<string>();
+    const forcedLineIds = new Set<string>();
+
+    for (const op of ops) {
+      if (!op || typeof op.opId !== 'string' || appliedOpIds.has(op.opId)) continue;
+      appliedOpIds.add(op.opId);
+      maxSeq = Math.max(maxSeq, op.seq);
+
+      if (op.type === 'moveNode' && op.nodeId && op.x !== undefined && op.y !== undefined) {
+        // 节点移动：实体级 LWW，绝对位置
+        const key = `node:${op.nodeId}`;
+        if ((entitySeqs.get(key) ?? -Infinity) >= op.seq) continue;
+        const node = nodes.find(n => n.id === op.nodeId);
+        if (!node) continue;
+        entitySeqs.set(key, op.seq);
+        changedRects.push({ x: node.x, y: node.y, width: node.width, height: node.height });
+        changedRects.push({ x: op.x, y: op.y, width: node.width, height: node.height });
+        movedNodeIds.add(op.nodeId);
+        nodes = nodes.map(n => (n.id === op.nodeId ? { ...n, x: op.x!, y: op.y! } : n));
+        const refit = refitGroupBoxes(groups, nodes);
+        // 分组框自适应变化也计入受影响区域
+        refit.forEach((g, i) => {
+          const old = groups[i];
+          if (g.x !== old.x || g.y !== old.y || g.width !== old.width || g.height !== old.height) {
+            changedRects.push({ x: old.x, y: old.y, width: old.width, height: old.height });
+            changedRects.push({ x: g.x, y: g.y, width: g.width, height: g.height });
+          }
+        });
+        groups = refit;
+        changed = true;
+      } else if (op.type === 'setGroupCollapsed' && op.groupId && op.collapsed !== undefined) {
+        // 分组折叠：实体级 LWW，绝对状态
+        const key = `group:${op.groupId}`;
+        if ((entitySeqs.get(key) ?? -Infinity) >= op.seq) continue;
+        const group = groups.find(g => g.id === op.groupId);
+        if (!group) continue;
+        entitySeqs.set(key, op.seq);
+        if (group.isCollapsed !== op.collapsed) {
+          groups = groups.map(g => (g.id === op.groupId ? { ...g, isCollapsed: op.collapsed! } : g));
+          // 展开时删除标记（undefined），与从未折叠的状态字节一致
+          nodes = nodes.map(n =>
+            group.nodeIds.includes(n.id) ? { ...n, isCollapsed: op.collapsed! || undefined } : n
+          );
+          changedRects.push({ x: group.x, y: group.y, width: group.width, height: group.height });
+          changedRects.push(getCollapsedGroupBox({ ...group, isCollapsed: op.collapsed! }));
+          collectSubtreeNodeIds(op.groupId, groups).forEach(id => movedNodeIds.add(id));
+          changed = true;
+        }
+      } else if (
+        (op.type === 'addWaypoint' || op.type === 'removeWaypoint' || op.type === 'updateWaypoint') &&
+        op.lineId
+      ) {
+        // 固定折点：按 (seq, opId) 重放日志折叠，任意到达顺序收敛
+        const line = lines.find(l => l.id === op.lineId);
+        if (!line) continue;
+        const log = [...(waypointOpLogs.get(op.lineId) ?? [])];
+        log.push({
+          opId: op.opId,
+          seq: op.seq,
+          kind: op.type,
+          index: op.waypointIndex,
+          position: op.position,
+        });
+        waypointOpLogs.set(op.lineId, log);
+        const waypoints = foldWaypointOps(log);
+        lines = lines.map(l =>
+          l.id === op.lineId ? { ...l, waypoints, waypointVersion: log.length } : l
+        );
+        forcedLineIds.add(op.lineId);
+        changed = true;
       }
+    }
+
+    if (!changed) {
+      set({ appliedOpIds, entitySeqs, waypointOpLogs, editSeq: maxSeq });
+      return;
+    }
+
+    // 增量重路由：仅受影响连线重算，且只有路径实际变化才递增版本；
+    // 连线标签互为障碍，迭代至不动点保证与操作到达顺序无关的收敛结果。
+    const affectedIds = computeAffectedLineIds(lines, changedRects, movedNodeIds);
+    const onlyIds = new Set([...affectedIds, ...forcedLineIds]);
+    const opsTrigger: RouteTrigger = { kind: 'apply-ops', seq: maxSeq };
+    let opsDiagPatch: Record<string, RouteDiagnostics> = {};
+    let prev = lines;
+    let reroutedLines = lines;
+    for (let i = 0; i < 8; i++) {
+      const pass = withComputedRoutes(prev, nodes, groups, onlyIds, opsTrigger);
+      opsDiagPatch = pass.diagnostics;
+      reroutedLines = pass.lines;
+      const stable = reroutedLines.every((l, idx) => l === prev[idx]);
+      prev = reroutedLines;
+      if (stable) break;
+    }
+    set({
+      diagram: {
+        ...state.diagram,
+        nodes,
+        groups,
+        lines: reroutedLines,
+        updatedAt: Date.now(),
+      },
+      appliedOpIds,
+      entitySeqs,
+      waypointOpLogs,
+      editSeq: maxSeq,
+      lineDiagnostics: mergeDiagnostics(state.lineDiagnostics, opsDiagPatch),
+    });
+    get().saveHistory();
+  },
+
+  beginRouteRequest: (lineId) => {
+    const state = get();
+    const line = state.diagram.lines.find(l => l.id === lineId);
+    if (!line || line.type !== 'polyline') return null;
+    const ctx = buildRoutingContext(state.diagram.nodes, state.diagram.groups, state.diagram.lines);
+    return {
+      lineId,
+      routeVersion: line.routeVersion ?? 0,
+      waypointVersion: line.waypointVersion ?? 0,
+      routeInputHash: computeRouteInputHash(line, ctx),
+    };
+  },
+
+  applyRouteResult: (ticket, result) => {
+    const state = get();
+    const line = state.diagram.lines.find(l => l.id === ticket.lineId);
+    if (!line || line.type !== 'polyline') return false;
+
+    const ctx = buildRoutingContext(state.diagram.nodes, state.diagram.groups, state.diagram.lines);
+    const currentHash = computeRouteInputHash(line, ctx);
+    // 过期票据：版本或输入摘要与当前行不一致时拒绝应用
+    if (
+      (line.routeVersion ?? 0) !== ticket.routeVersion ||
+      (line.waypointVersion ?? 0) !== ticket.waypointVersion ||
+      currentHash !== ticket.routeInputHash
+    ) {
+      return false;
+    }
+
+    set({
+      diagram: {
+        ...state.diagram,
+        lines: state.diagram.lines.map(l =>
+          l.id === ticket.lineId
+            ? {
+                ...l,
+                route: result.route.map(p => ({ x: p.x, y: p.y })),
+                conflicts: result.conflicts,
+                routeFallback: result.routeFallback || undefined,
+                routeInputHash: currentHash,
+                routeVersion: (l.routeVersion ?? 0) + 1,
+              }
+            : l
+        ),
+        updatedAt: Date.now(),
+      },
+    });
+    return true;
+  },
+
+  toggleDiagnostics: () => {
+    // 只切换视图开关，不触碰 diagram / 撤销历史 / 导出字节
+    set(state => ({ diagnosticsEnabled: !state.diagnosticsEnabled }));
+  },
+
+  explainLine: (lineId) => {
+    // 用同一寻路引擎重新产出诊断；确定性保证与既有路径一致
+    const state = get();
+    const line = state.diagram.lines.find(l => l.id === lineId);
+    if (!line || line.type !== 'polyline') return;
+    const ctx = buildRoutingContext(state.diagram.nodes, state.diagram.groups, state.diagram.lines);
+    const computed = computeLineRoute(line, ctx);
+    const previousTrigger = state.lineDiagnostics[lineId]?.trigger;
+    const diagnostics: RouteDiagnostics = {
+      ...computed.diagnostics,
+      routeVersion: line.routeVersion ?? 0,
+      ...(previousTrigger ? { trigger: previousTrigger } : {}),
+    };
+    set({
+      lineDiagnostics: {
+        ...state.lineDiagnostics,
+        [lineId]: diagnostics,
+      },
     });
   },
 

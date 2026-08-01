@@ -1,4 +1,62 @@
-import { FlowNode, FlowLine, VersionSnapshot, DiffResult, DiffType } from '@/types';
+import { FlowNode, FlowLine, NodeGroup, RoutePoint, RouteSegmentDiff, ConflictDiff, WaypointConflict, VersionSnapshot, DiffResult, DiffType } from '@/types';
+
+/** 比较两条路径，返回公共前缀/后缀之外真正变化的点段 */
+export function computeRouteDiff(
+  oldRoute: RoutePoint[] | undefined,
+  newRoute: RoutePoint[] | undefined
+): RouteSegmentDiff {
+  const a = oldRoute ?? [];
+  const b = newRoute ?? [];
+
+  let prefix = 0;
+  while (
+    prefix < a.length &&
+    prefix < b.length &&
+    a[prefix].x === b[prefix].x &&
+    a[prefix].y === b[prefix].y
+  ) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix].x === b[b.length - 1 - suffix].x &&
+    a[a.length - 1 - suffix].y === b[b.length - 1 - suffix].y
+  ) {
+    suffix++;
+  }
+
+  const oldChanged = a.slice(prefix, a.length - suffix);
+  const newChanged = b.slice(prefix, b.length - suffix);
+  return {
+    prefixLength: prefix,
+    suffixLength: suffix,
+    oldChanged,
+    newChanged,
+    changed: oldChanged.length > 0 || newChanged.length > 0,
+  };
+}
+
+function conflictKey(c: WaypointConflict): string {
+  return `${c.index}:${c.x}:${c.y}:${c.reason}`;
+}
+
+/** 比较两版冲突状态，返回新增与消除的冲突（含原因） */
+export function computeConflictDiff(
+  oldConflicts: WaypointConflict[] | undefined,
+  newConflicts: WaypointConflict[] | undefined
+): ConflictDiff {
+  const a = oldConflicts ?? [];
+  const b = newConflicts ?? [];
+  const aKeys = new Set(a.map(conflictKey));
+  const bKeys = new Set(b.map(conflictKey));
+  return {
+    added: b.filter(c => !aKeys.has(conflictKey(c))),
+    removed: a.filter(c => !bKeys.has(conflictKey(c))),
+  };
+}
 
 export function compareVersions(
   versionA: VersionSnapshot,
@@ -79,6 +137,29 @@ export function compareVersions(
     }
   }
 
+  const groupsA = new Map((versionA.groups ?? []).map(g => [g.id, g]));
+  const groupsB = new Map((versionB.groups ?? []).map(g => [g.id, g]));
+
+  for (const [id, group] of groupsA) {
+    if (!groupsB.has(id)) {
+      diffs.push({ diffType: 'removed', type: 'group', id, oldValue: group });
+    } else if (isGroupModified(group, groupsB.get(id)!)) {
+      diffs.push({
+        diffType: 'modified',
+        type: 'group',
+        id,
+        oldValue: group,
+        newValue: groupsB.get(id)!,
+      });
+    }
+  }
+
+  for (const [id, group] of groupsB) {
+    if (!groupsA.has(id)) {
+      diffs.push({ diffType: 'added', type: 'group', id, newValue: group });
+    }
+  }
+
   return diffs;
 }
 
@@ -107,8 +188,26 @@ function isLineModified(lineA: FlowLine, lineB: FlowLine): boolean {
     lineA.type !== lineB.type ||
     lineA.arrowStart !== lineB.arrowStart ||
     lineA.arrowEnd !== lineB.arrowEnd ||
+    lineA.fromNodeId !== lineB.fromNodeId ||
+    lineA.toNodeId !== lineB.toNodeId ||
     lineA.fromAnchor !== lineB.fromAnchor ||
-    lineA.toAnchor !== lineB.toAnchor;
+    lineA.toAnchor !== lineB.toAnchor ||
+    lineA.routeFallback !== lineB.routeFallback ||
+    JSON.stringify(lineA.waypoints ?? null) !== JSON.stringify(lineB.waypoints ?? null) ||
+    JSON.stringify(lineA.route ?? null) !== JSON.stringify(lineB.route ?? null) ||
+    JSON.stringify(lineA.conflicts ?? null) !== JSON.stringify(lineB.conflicts ?? null);
+}
+
+function isGroupModified(groupA: NodeGroup, groupB: NodeGroup): boolean {
+  return groupA.name !== groupB.name ||
+    groupA.x !== groupB.x ||
+    groupA.y !== groupB.y ||
+    groupA.width !== groupB.width ||
+    groupA.height !== groupB.height ||
+    groupA.isCollapsed !== groupB.isCollapsed ||
+    groupA.color !== groupB.color ||
+    groupA.parentGroupId !== groupB.parentGroupId ||
+    JSON.stringify(groupA.nodeIds) !== JSON.stringify(groupB.nodeIds);
 }
 
 export function formatTimestamp(timestamp: number): string {

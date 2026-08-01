@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { useFlowStore } from '@/store/useFlowStore';
 import { useCanvas } from '@/hooks/useCanvas';
 import { useKeyboard } from '@/hooks/useKeyboard';
@@ -10,6 +10,117 @@ import { GroupRenderer } from '../GroupRenderer';
 import { CommentBubble } from '../CommentBubble';
 import { ContextMenu } from '../ContextMenu';
 import { getTempLinePath, getSelectionBox } from '@/utils/geometry';
+import { buildRoutingContext, isNodeHidden } from '@/utils/routing';
+import { computeRouteDiff } from '@/utils/diffUtils';
+import { FlowLine, RouteDiagnostics } from '@/types';
+
+function pointsToPath(points: { x: number; y: number }[]): string {
+  if (points.length === 0) return '';
+  return `M ${points[0].x} ${points[0].y}` + points.slice(1).map(p => ` L ${p.x} ${p.y}`).join('');
+}
+
+/** 诊断覆盖层：障碍矩形、候选路线、端口（数据全部来自寻路过程） */
+const DiagnosticsOverlay: React.FC<{
+  diagnostics: RouteDiagnostics;
+  zoom: number;
+}> = ({ diagnostics, zoom }) => {
+  const chosen = diagnostics.candidates.filter(c => c.chosen);
+  const others = diagnostics.candidates.filter(c => !c.chosen);
+  return (
+    <g className="diagnostics-overlay" style={{ pointerEvents: 'none' }}>
+      {diagnostics.obstacles.map(o => (
+        <rect
+          key={`${o.kind}:${o.id}`}
+          x={o.x}
+          y={o.y}
+          width={o.width}
+          height={o.height}
+          fill="none"
+          stroke={o.kind === 'node' ? '#f59e0b' : o.kind === 'group' ? '#8b5cf6' : '#06b6d4'}
+          strokeWidth={1 / zoom}
+          strokeDasharray={`${4 / zoom},${3 / zoom}`}
+          opacity={0.7}
+        />
+      ))}
+      {others.map((c, i) => (
+        <path
+          key={`cand-${i}`}
+          d={pointsToPath(c.points)}
+          fill="none"
+          stroke="#94a3b8"
+          strokeWidth={1.5 / zoom}
+          opacity={0.6}
+        />
+      ))}
+      {chosen.map((c, i) => (
+        <path
+          key={`chosen-${i}`}
+          d={pointsToPath(c.points)}
+          fill="none"
+          stroke="#16a34a"
+          strokeWidth={2.5 / zoom}
+          opacity={0.8}
+        />
+      ))}
+      {[diagnostics.from, diagnostics.to].map((ep, i) => (
+        <circle
+          key={i}
+          cx={ep.point.x}
+          cy={ep.point.y}
+          r={4 / zoom}
+          fill={ep.proxyGroupId ? '#3b82f6' : '#16a34a'}
+          stroke="#ffffff"
+          strokeWidth={1 / zoom}
+        />
+      ))}
+    </g>
+  );
+};
+
+/** 版本比较覆盖层：突出真正变化的路径段（旧红虚线 / 新绿实线） */
+const RouteDiffOverlay: React.FC<{
+  diffs: { oldLine: FlowLine; newLine: FlowLine }[];
+  zoom: number;
+}> = ({ diffs, zoom }) => (
+  <g className="route-diff-overlay" style={{ pointerEvents: 'none' }}>
+    {diffs.map(({ oldLine, newLine }) => {
+      const diff = computeRouteDiff(oldLine.route, newLine.route);
+      if (!diff.changed) return null;
+      return (
+        <g key={newLine.id}>
+          {oldLine.route && oldLine.route.length >= 2 && (
+            <path
+              d={pointsToPath(oldLine.route)}
+              fill="none"
+              stroke="#ef4444"
+              strokeWidth={1.5 / zoom}
+              strokeDasharray={`${5 / zoom},${4 / zoom}`}
+              opacity={0.7}
+            />
+          )}
+          {diff.oldChanged.length >= 2 && (
+            <path
+              d={pointsToPath(diff.oldChanged)}
+              fill="none"
+              stroke="#ef4444"
+              strokeWidth={4 / zoom}
+              opacity={0.45}
+            />
+          )}
+          {diff.newChanged.length >= 2 && (
+            <path
+              d={pointsToPath(diff.newChanged)}
+              fill="none"
+              stroke="#16a34a"
+              strokeWidth={4 / zoom}
+              opacity={0.45}
+            />
+          )}
+        </g>
+      );
+    })}
+  </g>
+);
 
 interface CanvasProps {
   interactive?: boolean;
@@ -24,6 +135,8 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
     alignmentGuides,
     addNode,
     diffResults,
+    lineDiagnostics,
+    diagnosticsEnabled,
   } = useFlowStore();
 
   const previewVersionId = canvas.previewVersionId;
@@ -38,6 +151,35 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
   const activeGroups = previewVersionId && versions.length > 0
     ? versions.find(v => v.id === previewVersionId)?.groups || diagram.groups
     : diagram.groups;
+
+  // 折叠分组（含嵌套）隐藏的节点与内部连线
+  const { groupById, hiddenLineIds } = useMemo(() => {
+    const ctx = buildRoutingContext(activeNodes, activeGroups, activeLines);
+    return { groupById: ctx.groupById, hiddenLineIds: ctx.hiddenLineIds };
+  }, [activeNodes, activeGroups, activeLines]);
+
+  // 选中连线的诊断数据（来自实际寻路过程）
+  const selectedLineId = canvas.selectedLineIds.length === 1 ? canvas.selectedLineIds[0] : null;
+  const selectedDiagnostics =
+    diagnosticsEnabled && selectedLineId ? lineDiagnostics[selectedLineId] : null;
+
+  // 选中缺少诊断的连线（如导入后）时，用同一寻路引擎补算
+  useEffect(() => {
+    if (diagnosticsEnabled && selectedLineId && !lineDiagnostics[selectedLineId]) {
+      useFlowStore.getState().explainLine(selectedLineId);
+    }
+  }, [diagnosticsEnabled, selectedLineId, lineDiagnostics]);
+
+  // 版本比较中路径真正变化的连线对
+  const routeDiffPairs = useMemo(() => {
+    if (!canvas.compareVersionIds) return [];
+    return diffResults
+      .filter(
+        d => d.type === 'line' && d.diffType === 'modified' && d.oldValue && d.newValue
+      )
+      .map(d => ({ oldLine: d.oldValue as FlowLine, newLine: d.newValue as FlowLine }))
+      .filter(p => computeRouteDiff(p.oldLine.route, p.newLine.route).changed);
+  }, [diffResults, canvas.compareVersionIds]);
 
   const getDiffType = (type: 'node' | 'line' | 'group', id: string): 'added' | 'removed' | 'modified' | 'moved' | null => {
     const diff = diffResults.find(d => d.type === type && d.id === id);
@@ -200,7 +342,9 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
           </g>
 
           <g className="lines-layer">
-            {activeLines.map((line) => (
+            {activeLines
+              .filter(line => !hiddenLineIds.has(line.id))
+              .map((line) => (
               <LineRenderer
                 key={line.id}
                 line={line}
@@ -214,10 +358,7 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
 
           <g className="nodes-layer">
             {activeNodes
-              .filter(node => {
-                const group = node.groupId ? activeGroups.find(g => g.id === node.groupId) : null;
-                return !group || !group.isCollapsed;
-              })
+              .filter(node => !isNodeHidden(node, groupById))
               .map((node) => (
                 <NodeRenderer
                   key={node.id}
@@ -240,6 +381,14 @@ export const Canvas: React.FC<CanvasProps> = ({ interactive = true }) => {
               strokeDasharray="8,4"
               opacity="0.8"
             />
+          )}
+
+          {selectedDiagnostics && (
+            <DiagnosticsOverlay diagnostics={selectedDiagnostics} zoom={canvas.zoom} />
+          )}
+
+          {routeDiffPairs.length > 0 && (
+            <RouteDiffOverlay diffs={routeDiffPairs} zoom={canvas.zoom} />
           )}
 
           {interactive && !previewVersionId && selectionBox && (
