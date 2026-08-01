@@ -14,6 +14,7 @@ import {
   Clock,
   MessageSquare,
   Command,
+  Route,
 } from 'lucide-react';
 import { useFlowStore } from '@/store/useFlowStore';
 import { templates } from '@/utils/templates';
@@ -36,6 +37,7 @@ export const TopToolbar: React.FC = () => {
     saveVersion,
     toggleVersionPanel,
     toggleCommentPanel,
+    toggleDiagnostics,
     setShowCommandPalette,
   } = useFlowStore();
 
@@ -228,6 +230,18 @@ export const TopToolbar: React.FC = () => {
             title="评论 (H)"
           >
             <MessageSquare className="w-5 h-5" />
+          </button>
+
+          <button
+            onClick={toggleDiagnostics}
+            className={`p-2 rounded-lg transition-colors ${
+              canvas.showDiagnostics
+                ? 'bg-blue-100 text-blue-600'
+                : 'text-gray-600 hover:bg-gray-100'
+            }`}
+            title="路由诊断"
+          >
+            <Route className="w-5 h-5" />
           </button>
 
           <button
