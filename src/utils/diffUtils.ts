@@ -1,4 +1,4 @@
-import { FlowNode, FlowLine, VersionSnapshot, DiffResult, DiffType } from '@/types';
+import { FlowNode, FlowLine, NodeGroup, VersionSnapshot, DiffResult, DiffType } from '@/types';
 
 export function compareVersions(
   versionA: VersionSnapshot,
@@ -79,7 +79,29 @@ export function compareVersions(
     }
   }
 
+  const groupsA = new Map((versionA.groups || []).map(g => [g.id, g]));
+  const groupsB = new Map((versionB.groups || []).map(g => [g.id, g]));
+
+  for (const [id, group] of groupsA) {
+    if (!groupsB.has(id)) {
+      diffs.push({ diffType: 'removed', type: 'group', id, oldValue: group });
+    } else if (isGroupModified(group, groupsB.get(id)!)) {
+      diffs.push({ diffType: 'modified', type: 'group', id, oldValue: group, newValue: groupsB.get(id)! });
+    }
+  }
+  for (const [id, group] of groupsB) {
+    if (!groupsA.has(id)) {
+      diffs.push({ diffType: 'added', type: 'group', id, newValue: group });
+    }
+  }
+
   return diffs;
+}
+
+function isGroupModified(a: NodeGroup, b: NodeGroup): boolean {
+  return a.x !== b.x || a.y !== b.y || a.width !== b.width || a.height !== b.height ||
+    a.isCollapsed !== b.isCollapsed || a.name !== b.name || a.color !== b.color ||
+    JSON.stringify(a.nodeIds) !== JSON.stringify(b.nodeIds);
 }
 
 function getNodeDiffType(nodeA: FlowNode, nodeB: FlowNode): DiffType | null {
@@ -101,6 +123,8 @@ function getNodeDiffType(nodeA: FlowNode, nodeB: FlowNode): DiffType | null {
 }
 
 function isLineModified(lineA: FlowLine, lineB: FlowLine): boolean {
+  const waypointsA = JSON.stringify(lineA.waypoints || []);
+  const waypointsB = JSON.stringify(lineB.waypoints || []);
   return lineA.label !== lineB.label ||
     lineA.color !== lineB.color ||
     lineA.width !== lineB.width ||
@@ -108,7 +132,8 @@ function isLineModified(lineA: FlowLine, lineB: FlowLine): boolean {
     lineA.arrowStart !== lineB.arrowStart ||
     lineA.arrowEnd !== lineB.arrowEnd ||
     lineA.fromAnchor !== lineB.fromAnchor ||
-    lineA.toAnchor !== lineB.toAnchor;
+    lineA.toAnchor !== lineB.toAnchor ||
+    waypointsA !== waypointsB;
 }
 
 export function formatTimestamp(timestamp: number): string {
@@ -153,7 +178,7 @@ export function generateVersionDescription(
   if (addedLines < 0) actions.push(`删除 ${Math.abs(addedLines)} 条连线`);
 
   if (actions.length === 0) {
-    const movedCount = newNodes.filter((n, i) => {
+    const movedCount = newNodes.filter((n) => {
       const oldNode = oldNodes.find(on => on.id === n.id);
       return oldNode && (oldNode.x !== n.x || oldNode.y !== n.y);
     }).length;
